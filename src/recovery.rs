@@ -1,7 +1,7 @@
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -320,14 +320,14 @@ fn evaluate_rollback_plan(
     pkg_mgr: &dyn PackageManager,
     snapshot_provider: Option<&dyn SnapshotProvider>,
 ) -> Result<RollbackPlan> {
-    let conf = pkg_mgr.parse_pacman_conf().unwrap_or_default();
+    let conf = pkg_mgr.parse_pacman_conf()?;
     let cache_dirs = if conf.cache_dirs.is_empty() {
         vec![PathBuf::from(crate::config::DEFAULT_CACHE_DIR)]
     } else {
         conf.cache_dirs.clone()
     };
-    let archives = pkg_mgr.scan_cache(&cache_dirs).unwrap_or_default();
-    let local_pkgs = pkg_mgr.local_packages().unwrap_or_default();
+    let archives = pkg_mgr.scan_cache(&cache_dirs)?;
+    let local_pkgs = pkg_mgr.local_packages()?;
     let preferred_arches = expand_preferred_arches(&conf.architecture);
 
     let sibling_old_versions: HashMap<&str, &PackageDeltaRecord> = tx
@@ -704,6 +704,21 @@ fn build_snapshot_fallback(
     None
 }
 
+/// Return the rollback commands that `--apply` must execute, in deterministic order.
+///
+/// Newly installed packages are removed first so their dependency constraints on
+/// upgraded packages cannot block the subsequent atomic `pacman -U` rollback.
+pub fn apply_commands(plan: &RollbackPlan) -> Vec<&[String]> {
+    let mut commands = Vec::new();
+    if let Some(ref remove) = plan.remove_command {
+        commands.push(remove.as_slice());
+    }
+    if let Some(ref pacman) = plan.pacman_command {
+        commands.push(pacman.as_slice());
+    }
+    commands
+}
+
 /// Format a shell command preview cleanly for TTY output.
 pub fn format_command(cmd: &[String]) -> String {
     cmd.iter()
@@ -900,23 +915,27 @@ pub fn plan_ignore_pkg_edit(
     })
 }
 
-/// Apply a planned edit atomically: write `<file>.nadi.bak`, write a temp file
-/// in the same directory with mode `0644`, and atomically rename into place.
+/// Apply a planned edit atomically with `O_EXCL`/`O_NOFOLLOW`, preserving the
+/// original file mode, syncing before rename, and never overwriting prior backups.
 pub fn apply_pacman_conf_edit(path: &Path, edit: &PacmanConfEdit) -> Result<PathBuf> {
     if !edit.changed {
         return Ok(backup_path_for(path));
     }
 
-    // Fail cleanly with actionable PermissionDenied if file is not writable.
-    if path.exists() {
-        fs::OpenOptions::new()
-            .write(true)
-            .open(path)
-            .map_err(|e| NadiError::from_io(path, e))?;
+    let mut original = open_original_secure(path).map_err(|e| NadiError::from_io(path, e))?;
+    let original_meta = original
+        .metadata()
+        .map_err(|e| NadiError::from_io(path, e))?;
+    if !original_meta.file_type().is_file() {
+        return Err(NadiError::Config(format!(
+            "Refusing to edit non-regular pacman config path: {}",
+            path.display()
+        )));
     }
+    let original_perms = original_meta.permissions();
 
-    let backup_path = backup_path_for(path);
-    fs::copy(path, &backup_path).map_err(|e| NadiError::from_io(&backup_path, e))?;
+    let backup_path = create_backup(path, &mut original, original_perms.clone())?;
+    drop(original);
 
     let parent = path
         .parent()
@@ -926,23 +945,93 @@ pub fn apply_pacman_conf_edit(path: &Path, edit: &PacmanConfEdit) -> Result<Path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("pacman.conf");
-    let tmp_path = parent.join(format!(".{fname}.nadi.tmp.{}", std::process::id()));
 
-    {
-        let mut file = fs::File::create(&tmp_path).map_err(|e| NadiError::from_io(&tmp_path, e))?;
+    let mut tmp_path = None;
+    let mut tmp_file = None;
+    for _ in 0..16 {
+        let candidate = parent.join(format!(".{fname}.nadi.tmp.{}", random_suffix()));
+        match create_new_secure(&candidate, 0o600) {
+            Ok(file) => {
+                tmp_path = Some(candidate);
+                tmp_file = Some(file);
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(NadiError::from_io(candidate, err)),
+        }
+    }
+    let (Some(tmp_path), Some(mut file)) = (tmp_path, tmp_file) else {
+        return Err(NadiError::Config(format!(
+            "Could not allocate a unique temporary file beside {}",
+            path.display()
+        )));
+    };
+
+    let write_result = (|| -> Result<()> {
         file.write_all(edit.updated_content.as_bytes())
+            .map_err(|e| NadiError::from_io(&tmp_path, e))?;
+        file.set_permissions(original_perms)
             .map_err(|e| NadiError::from_io(&tmp_path, e))?;
         file.sync_all()
             .map_err(|e| NadiError::from_io(&tmp_path, e))?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
 
-    set_file_mode_0644(&tmp_path);
     fs::rename(&tmp_path, path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         NadiError::from_io(path, e)
     })?;
+    let _ = sync_directory(parent);
 
     Ok(backup_path)
+}
+
+fn create_backup(path: &Path, original: &mut fs::File, perms: fs::Permissions) -> Result<PathBuf> {
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("pacman.conf");
+    let stamp = jiff::Timestamp::now().as_second();
+    let mut candidates = vec![path.with_file_name(format!("{fname}.nadi.bak"))];
+    for idx in 1..=100 {
+        candidates.push(path.with_file_name(format!("{fname}.nadi.bak.{stamp}.{idx}")));
+    }
+
+    for candidate in candidates {
+        match create_new_secure(&candidate, 0o600) {
+            Ok(mut backup_file) => {
+                let copy_result = io::copy(original, &mut backup_file)
+                    .map_err(|e| NadiError::from_io(&candidate, e))
+                    .and_then(|_| {
+                        backup_file
+                            .set_permissions(perms.clone())
+                            .map_err(|e| NadiError::from_io(&candidate, e))
+                    })
+                    .and_then(|_| {
+                        backup_file
+                            .sync_all()
+                            .map_err(|e| NadiError::from_io(&candidate, e))
+                    });
+                if let Err(err) = copy_result {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(err);
+                }
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(NadiError::from_io(candidate, err)),
+        }
+    }
+
+    Err(NadiError::Config(format!(
+        "Could not allocate a unique backup path beside {}",
+        path.display()
+    )))
 }
 
 fn backup_path_for(path: &Path) -> PathBuf {
@@ -953,18 +1042,69 @@ fn backup_path_for(path: &Path) -> PathBuf {
     path.with_file_name(format!("{fname}.nadi.bak"))
 }
 
-#[cfg(unix)]
-fn set_file_mode_0644(path: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    if let Ok(meta) = fs::metadata(path) {
-        let mut perms = meta.permissions();
-        perms.set_mode(0o644);
-        let _ = fs::set_permissions(path, perms);
+fn random_suffix() -> String {
+    let mut bytes = [0u8; 16];
+    let random_ok = fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut bytes))
+        .is_ok();
+    if random_ok {
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            out.push_str(&format!("{byte:02x}"));
+        }
+        out
+    } else {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("{:x}{:x}", std::process::id(), nanos)
     }
 }
 
+#[cfg(unix)]
+fn open_original_secure(path: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
 #[cfg(not(unix))]
-fn set_file_mode_0644(_path: &Path) {}
+fn open_original_secure(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new().read(true).write(true).open(path)
+}
+
+#[cfg(unix)]
+fn create_new_secure(path: &Path, mode: u32) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn create_new_secure(path: &Path, _mode: u32) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
+#[cfg(unix)]
+fn sync_directory(path: &Path) -> io::Result<()> {
+    fs::File::open(path)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_directory(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
 
 /// Read-only Snapper snapshot provider (`snapper --jsonout --iso`).
 #[derive(Debug, Clone)]

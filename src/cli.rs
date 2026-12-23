@@ -144,7 +144,7 @@ pub enum Commands {
         pkg: Option<String>,
 
         /// Execute rollback command after explicit [y/N] confirmation (default: dry-run)
-        #[arg(long)]
+        #[arg(long, conflicts_with = "json")]
         apply: bool,
 
         /// Allow overriding UNSAFE_BLOCKED guard when --apply is set
@@ -170,7 +170,7 @@ pub enum Commands {
         reason: String,
 
         /// Write backup + updated pacman.conf and record pin after [y/N] confirmation
-        #[arg(long)]
+        #[arg(long, conflicts_with = "json")]
         apply: bool,
 
         /// Output JSON preview
@@ -188,7 +188,7 @@ pub enum Commands {
         pacman_conf: PathBuf,
 
         /// Write backup + updated pacman.conf and deactivate pin after [y/N] confirmation
-        #[arg(long)]
+        #[arg(long, conflicts_with = "json")]
         apply: bool,
 
         /// Output JSON preview
@@ -685,6 +685,11 @@ fn handle_rollback(
     force_unsafe: bool,
     json: bool,
 ) -> Result<()> {
+    if apply && json {
+        anyhow::bail!(
+            "--apply cannot be combined with --json; use --json alone for a dry-run preview or --apply without --json"
+        );
+    }
     let db = LedgerDb::open_read_only(db_path)?;
     let pkg_mgr = RealPackageManager::default();
     let snap_provider = recovery::detect_snapshot_provider();
@@ -744,22 +749,36 @@ fn handle_rollback(
         );
     }
 
-    let Some(ref cmd) = plan.pacman_command else {
+    let commands = recovery::apply_commands(&plan);
+    if commands.is_empty() {
         anyhow::bail!(
-            "No atomic pacman -U command available (status {}). Use snapshot fallback instead.",
+            "No rollback commands available (status {}). Use snapshot fallback instead.",
             plan.status.tag()
         );
-    };
+    }
 
-    let cmd_str = recovery::format_command(cmd);
-    if !recovery::confirm_interactive(&format!("\nExecute '{cmd_str}'?"))? {
+    let command_preview = commands
+        .iter()
+        .enumerate()
+        .map(|(idx, cmd)| format!("  {}. {}", idx + 1, recovery::format_command(cmd)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !recovery::confirm_interactive(&format!(
+        "\nExecute the following rollback command(s)?\n{command_preview}"
+    ))? {
         println!("Cancelled. No changes executed.");
         return Ok(());
     }
 
-    let status = Command::new(&cmd[0]).args(&cmd[1..]).status()?;
-    if !status.success() {
-        anyhow::bail!("Rollback command exited with status {status}");
+    for (idx, cmd) in commands.iter().enumerate() {
+        let cmd_str = recovery::format_command(cmd);
+        let status = Command::new(&cmd[0]).args(&cmd[1..]).status()?;
+        if !status.success() {
+            let remaining = commands.len().saturating_sub(idx + 1);
+            anyhow::bail!(
+                "Rollback command '{cmd_str}' exited with status {status}; {remaining} later command(s) not run and earlier commands may already have been applied"
+            );
+        }
     }
     Ok(())
 }
@@ -772,6 +791,11 @@ fn handle_pin(
     apply: bool,
     json: bool,
 ) -> Result<()> {
+    if apply && json {
+        anyhow::bail!(
+            "--apply cannot be combined with --json; use --json alone for a dry-run preview or --apply without --json"
+        );
+    }
     let content =
         fs::read_to_string(pacman_conf).map_err(|e| NadiError::from_io(pacman_conf, e))?;
     let edit = recovery::plan_ignore_pkg_edit(&content, &[pkg.to_string()], &[])?;
@@ -808,11 +832,7 @@ fn handle_pin(
 
     let db = LedgerDb::open_read_write(db_path)?;
     if edit.changed {
-        let prompt = format!(
-            "\nBackup {}.nadi.bak and update {}?",
-            pacman_conf.display(),
-            pacman_conf.display()
-        );
+        let prompt = format!("\nBack up {} and update it?", pacman_conf.display());
         if !recovery::confirm_interactive(&prompt)? {
             println!("Cancelled. No files modified.");
             return Ok(());
@@ -848,6 +868,11 @@ fn handle_unpin(
     apply: bool,
     json: bool,
 ) -> Result<()> {
+    if apply && json {
+        anyhow::bail!(
+            "--apply cannot be combined with --json; use --json alone for a dry-run preview or --apply without --json"
+        );
+    }
     let content =
         fs::read_to_string(pacman_conf).map_err(|e| NadiError::from_io(pacman_conf, e))?;
     let edit = recovery::plan_ignore_pkg_edit(&content, &[], &[pkg.to_string()])?;
@@ -884,11 +909,7 @@ fn handle_unpin(
 
     let db = LedgerDb::open_read_write(db_path)?;
     if edit.changed {
-        let prompt = format!(
-            "\nBackup {}.nadi.bak and update {}?",
-            pacman_conf.display(),
-            pacman_conf.display()
-        );
+        let prompt = format!("\nBack up {} and update it?", pacman_conf.display());
         if !recovery::confirm_interactive(&prompt)? {
             println!("Cancelled. No files modified.");
             return Ok(());
@@ -997,7 +1018,7 @@ fn print_rollback_plan(label: &str, plan: &RollbackPlan) {
     }
 
     if let Some(ref rcmd) = plan.remove_command {
-        println!("\nOptional Remove Newly Installed Package(s):");
+        println!("\nRemove Newly Installed Package(s) (apply executes this first):");
         println!("  {}", recovery::format_command(rcmd));
     }
 
@@ -1207,9 +1228,22 @@ fn health_tag(status: HealthStatus) -> &'static str {
 }
 
 fn short_id(id: &str) -> &str {
-    if id.len() > 12 {
-        &id[..12]
-    } else {
-        id
+    match id.char_indices().nth(12) {
+        Some((idx, _)) => &id[..idx],
+        None => id,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short_id;
+
+    #[test]
+    fn short_id_truncates_on_char_boundaries() {
+        let multi_byte = "abcdefghij🚀xxxxx";
+        assert_eq!(short_id(multi_byte), "abcdefghij🚀x");
+        assert_eq!(short_id("short"), "short");
+        assert_eq!(short_id("启动-🚀"), "启动-🚀");
+        assert_eq!(short_id("🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀").chars().count(), 12);
     }
 }

@@ -315,73 +315,27 @@ pub fn run_blame(
             Some(snap.id),
         )
     } else {
-        // Live in-memory fallback when no watchdog snapshot exists yet.
-        let boot_id = probe.boot_id()?;
-        let kernel_version = probe.kernel_version()?;
-        let entries = probe.journal_errors("0", watchdog::DEFAULT_MIN_PRIORITY)?;
-        let mut units = probe.failed_system_units()?;
-        let user_units = probe.failed_user_units(None)?;
-        units.extend(user_units);
-        let j_user = watchdog::extract_user_unit_failures_from_journal(&entries);
-        for ju in j_user {
-            if !units.iter().any(|u| u.unit == ju.unit) {
-                units.push(ju);
-            }
-        }
-        let mut known_noise = db.known_noise_fingerprints().unwrap_or_default();
-        let prior_clean_boots = db.count_prior_baseline_boots(&boot_id).unwrap_or(0);
-        let baseline_source = if prior_clean_boots >= 2 {
-            BaselineSource::DbHistory
-        } else {
-            let prev1 = probe
-                .journal_errors("-1", watchdog::DEFAULT_MIN_PRIORITY)
-                .unwrap_or_default();
-            let prev2 = probe
-                .journal_errors("-2", watchdog::DEFAULT_MIN_PRIORITY)
-                .unwrap_or_default();
-            if !prev1.is_empty() && !prev2.is_empty() {
-                let cold = watchdog::build_cold_start_noise(&prev1, &prev2);
-                known_noise.extend(cold);
-                BaselineSource::JournalPrevBoots
-            } else {
-                BaselineSource::None
-            }
-        };
-        let mut seen_fp = HashSet::new();
-        let mut errors = Vec::new();
-        let mut has_crit = false;
-        for entry in &entries {
-            let fp = watchdog::compute_fingerprint(entry);
-            if known_noise.contains(&fp.fingerprint) || !seen_fp.insert(fp.fingerprint.clone()) {
-                continue;
-            }
-            if fp.priority <= 2 {
-                has_crit = true;
-            }
-            errors.push(BootErrorRecord {
-                id: 0,
-                boot_snapshot_id: 0,
-                fingerprint: fp.fingerprint,
-                occurrences: 1,
-                priority: fp.priority,
-                is_new: true,
-                raw_excerpt: fp.sample_message,
-                scope: fp.scope,
-                unit_name: fp.unit_name,
-                exe_path: fp.exe_path,
-                syslog_identifier: fp.syslog_identifier,
-                normalized_message: fp.normalized_message,
-            });
-        }
-        let health =
-            watchdog::classify_health_status(units.len(), has_crit, errors.len(), 0, units.len());
+        // Live in-memory fallback shares the exact watchdog evaluation path so
+        // baselines, failed-unit diffs, and correlated-error health agree.
+        let watchdog::BootEvaluation {
+            boot_id,
+            kernel_version,
+            health_status,
+            baseline_source,
+            failed_system_units,
+            failed_user_units,
+            new_errors,
+            ..
+        } = watchdog::evaluate_boot(db, probe, pkg_mgr, now)?;
+        let mut units = failed_system_units;
+        units.extend(failed_user_units);
         (
             boot_id,
             kernel_version,
-            health,
+            health_status,
             baseline_source,
             units,
-            errors,
+            new_errors,
             None,
         )
     };

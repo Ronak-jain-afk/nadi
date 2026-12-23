@@ -291,3 +291,39 @@ fn extracts_user_unit_failure_from_journal_without_dbus() {
     assert_eq!(failures[0].unit, "pipewire-pulse.service");
     assert!(failures[0].is_user);
 }
+
+#[test]
+fn high_priority_non_failure_user_unit_message_is_not_a_failed_unit() {
+    use nadi::traits::JournalEntry;
+
+    let entries = vec![
+        JournalEntry {
+            cursor: None,
+            boot_id: "boot-1".into(),
+            priority: 2,
+            message: "CRITICAL: thermal zone reached configured throttle threshold".into(),
+            syslog_identifier: Some("power-profiles-daemon".into()),
+            transport: Some("journal".into()),
+            exe: None,
+            systemd_unit: None,
+            systemd_user_unit: Some("power-profiles-daemon.service".into()),
+            realtime_timestamp: None,
+        },
+        JournalEntry {
+            cursor: None,
+            boot_id: "boot-1".into(),
+            priority: 2,
+            message: "pulseaudio.service: Failed with result 'exit-code'.".into(),
+            syslog_identifier: Some("systemd".into()),
+            transport: Some("journal".into()),
+            exe: None,
+            systemd_unit: None,
+            systemd_user_unit: Some("pulseaudio.service".into()),
+            realtime_timestamp: None,
+        },
+    ];
+
+    let failures = extract_user_unit_failures_from_journal(&entries);
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].unit, "pulseaudio.service");
+}

@@ -741,3 +741,137 @@ fn live_blame_computes_cold_start_baseline_in_memory() {
     assert_eq!(report.new_errors.len(), 1);
     assert!(report.new_errors[0].raw_excerpt.contains("NVRM"));
 }
+
+struct LiveSignalProbe {
+    boot_id: String,
+    journal: Vec<JournalEntry>,
+    failed_user: Vec<FailedUnit>,
+}
+
+impl SystemProbe for LiveSignalProbe {
+    fn boot_id(&self) -> Result<String> {
+        Ok(self.boot_id.clone())
+    }
+    fn kernel_version(&self) -> Result<String> {
+        Ok("6.18.1".into())
+    }
+    fn journal_errors(&self, selector: &str, _p: u8) -> Result<Vec<JournalEntry>> {
+        Ok(if selector == "0" {
+            self.journal.clone()
+        } else {
+            Vec::new()
+        })
+    }
+    fn failed_system_units(&self) -> Result<Vec<FailedUnit>> {
+        Ok(Vec::new())
+    }
+    fn failed_user_units(&self, _uid: Option<u32>) -> Result<Vec<FailedUnit>> {
+        Ok(self.failed_user.clone())
+    }
+    fn root_fstype(&self) -> Result<String> {
+        Ok("btrfs".into())
+    }
+}
+
+#[test]
+fn live_blame_compares_failed_units_against_last_healthy_baseline() {
+    let dir = TempDir::new().unwrap();
+    let db = LedgerDb::open_read_write(dir.path().join("ledger.db")).unwrap();
+    let preexisting = FailedUnit {
+        unit: "pipewire-pulse.service".into(),
+        load: "loaded".into(),
+        active: "failed".into(),
+        sub: "failed".into(),
+        description: "PipeWire PulseAudio".into(),
+        is_user: true,
+    };
+    db.upsert_boot_snapshot(&NewBootSnapshot {
+        boot_id: "boot-prev".into(),
+        prev_boot_id: None,
+        recorded_at: "2026-12-22T10:00:00Z".into(),
+        kernel_version: "6.18.1".into(),
+        last_transaction_id: None,
+        failed_system_units: vec![],
+        failed_user_units: vec![preexisting.clone()],
+        total_error_count: 0,
+        new_error_count: 0,
+        health_status: HealthStatus::Healthy,
+        baseline_source: BaselineSource::DbHistory,
+    })
+    .unwrap();
+    let probe = LiveSignalProbe {
+        boot_id: "boot-live".into(),
+        journal: vec![],
+        failed_user: vec![preexisting],
+    };
+    let pkg_mgr = MockPkgMgr {
+        owners: HashMap::new(),
+        fragments: HashMap::new(),
+        local_pkgs: Vec::new(),
+    };
+    let now: Timestamp = "2026-12-23T12:00:00Z".parse().unwrap();
+
+    // Force the live fallback path instead of replaying the stored snapshot.
+    let report = run_blame(&db, &probe, &pkg_mgr, Some("boot-live"), false, now).unwrap();
+    assert_eq!(report.health_status, HealthStatus::Healthy);
+    assert!(!report.persisted);
+}
+
+#[test]
+fn live_blame_detects_correlated_new_errors_in_fallback_path() {
+    let dir = TempDir::new().unwrap();
+    let db = LedgerDb::open_read_write(dir.path().join("ledger.db")).unwrap();
+    db.insert_sync_log_transaction(&SyncLogTransaction {
+        status: TransactionStatus::Completed,
+        pacman_cmd: Some("pacman -Syu".into()),
+        started_at: "2026-12-23T10:00:00Z".into(),
+        completed_at: Some("2026-12-23T10:00:01Z".into()),
+        log_path: "/var/log/pacman.log".into(),
+        log_offset_start: 0,
+        log_offset_end: Some(1),
+        snapshot_backend: None,
+        pre_snapshot_id: None,
+        post_snapshot_id: None,
+        deltas: vec![NewPackageDelta {
+            package_name: "pipewire".into(),
+            action: PackageAction::Upgraded,
+            old_version: Some("1:1.6.11-1".into()),
+            new_version: Some("1:1.6.12-1".into()),
+            arch: Some("x86_64".into()),
+            cached_old_path: None,
+            cached_new_path: None,
+            bump_class: BumpClass::Minor,
+        }],
+    })
+    .unwrap();
+
+    let make_error = |n: usize| JournalEntry {
+        cursor: None,
+        boot_id: "boot-live".into(),
+        priority: 3,
+        message: format!("pw.context: failed to open device #{n}"),
+        syslog_identifier: Some("pipewire".into()),
+        transport: Some("journal".into()),
+        exe: Some("/usr/bin/pipewire".into()),
+        systemd_unit: None,
+        systemd_user_unit: Some("pipewire.service".into()),
+        realtime_timestamp: None,
+    };
+    let probe = LiveSignalProbe {
+        boot_id: "boot-live".into(),
+        journal: (1..=3).map(make_error).collect(),
+        failed_user: vec![],
+    };
+    let mut owners = HashMap::new();
+    owners.insert("/usr/bin/pipewire".into(), "pipewire".into());
+    let pkg_mgr = MockPkgMgr {
+        owners,
+        fragments: HashMap::new(),
+        local_pkgs: Vec::new(),
+    };
+    let now: Timestamp = "2026-12-23T12:00:00Z".parse().unwrap();
+
+    let report = run_blame(&db, &probe, &pkg_mgr, Some("boot-live"), false, now).unwrap();
+    assert_eq!(report.new_errors.len(), 3);
+    assert_eq!(report.health_status, HealthStatus::Regressed);
+}

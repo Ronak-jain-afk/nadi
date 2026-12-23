@@ -196,3 +196,37 @@ fn explain_with_fallback_handles_success_and_offline_gracefully() {
         other => panic!("expected Unavailable on closed port, got {other:?}"),
     }
 }
+
+#[test]
+fn build_prompt_budget_is_enforced_for_multibyte_utf8_content() {
+    let mut report = sample_large_report();
+    report.failed_units = vec![FailedUnit {
+        unit: "失败🚀服务-".repeat(300),
+        load: "loaded".into(),
+        active: "failed".into(),
+        sub: "failed".into(),
+        description: "multi-byte failure".into(),
+        is_user: true,
+    }];
+    report.new_errors[0].raw_excerpt = "错误🚀原因 ".repeat(200);
+    report.suspects[0].package_name = "软件包🚀名称".repeat(100);
+
+    let prompt = build_prompt(&report, Some("[CO-DOWNGRADE]"));
+    let total_tokens = estimate_tokens(&prompt.system)
+        + estimate_tokens(&prompt.user)
+        + prompt.max_tokens as usize;
+    assert!(
+        total_tokens <= TOTAL_TOKEN_CEILING,
+        "multi-byte prompt exceeded budget: {total_tokens} > {TOTAL_TOKEN_CEILING}"
+    );
+    assert!(estimate_tokens(&prompt.user) <= MAX_CONTEXT_TOKENS);
+    let max_user_bytes = (MAX_CONTEXT_TOKENS as f32 * 3.5).floor() as usize;
+    assert!(
+        prompt.user.len() <= max_user_bytes,
+        "prompt user bytes {} exceed {max_user_bytes}",
+        prompt.user.len()
+    );
+    assert!(prompt.user.contains("[CO-DOWNGRADE]"));
+    // String::from_utf8 is guaranteed for String; verify truncation did not leave broken chars.
+    assert!(std::str::from_utf8(prompt.user.as_bytes()).is_ok());
+}

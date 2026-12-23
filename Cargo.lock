@@ -1047,6 +1047,7 @@ dependencies = [
  "clap",
  "crossterm",
  "jiff",
+ "libc",
  "ratatui",
  "rusqlite",
  "serde",
