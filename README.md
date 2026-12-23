@@ -22,7 +22,7 @@ It records `pacman` transactions through native `libalpm` hooks, captures post-b
 - [Design Principles](#design-principles)
 - [Architecture Overview](#architecture-overview)
 - [Requirements](#requirements)
-- [Installation (AUR / From Source)](#installation-aur--from-source)
+- [Installation](#installation)
 - [Post-Install Setup](#post-install-setup)
 - [Quick Start](#quick-start)
 - [CLI Reference](#cli-reference)
@@ -81,28 +81,25 @@ User (raw TTY or terminal, root or non-root)
 
 Note: SQLite is compiled in via `rusqlite` with the `bundled` feature, so Nadi does not depend on system `libsqlite3.so` surviving a broken library upgrade.
 
-## Installation (AUR / From Source)
+## Installation
 
-### AUR
+### Prebuilt Package (GitHub Release)
 
-Once published to the AUR, install with your preferred AUR helper:
-
-```bash
-yay -S nadi
-# or
-paru -S nadi
-```
-
-An AUR-ready package template is included at [packaging/PKGBUILD](packaging/PKGBUILD) with its post-install message script at [packaging/nadi.install](packaging/nadi.install).
-
-To test or build the package locally from a tagged release tarball:
+Install the prebuilt Arch package directly with `pacman`:
 
 ```bash
-cd packaging
-makepkg -si
+sudo pacman -U https://github.com/Ronak-jain-afk/nadi/releases/download/v0.1.0/nadi-0.1.0-1-x86_64.pkg.tar.zst
 ```
 
-### From Source
+### Build the Arch Package from Source
+
+```bash
+git clone https://github.com/Ronak-jain-afk/nadi.git && cd nadi/packaging && makepkg -si
+```
+
+Note: Publication to the AUR (`yay -S nadi` / `paru -S nadi`) is pending AUR new-account registration reopening. An AUR-ready template is included at [packaging/PKGBUILD](packaging/PKGBUILD) with [packaging/.SRCINFO](packaging/.SRCINFO) and [packaging/nadi.install](packaging/nadi.install).
+
+### Manual Build with Cargo
 
 Standard build (includes optional local LLM support via `ureq`):
 
