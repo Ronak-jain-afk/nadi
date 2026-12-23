@@ -1,0 +1,1207 @@
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::db::{PackageAction, PackageDeltaRecord, RollbackStatus, TransactionWithDeltas};
+use crate::error::{NadiError, Result};
+use crate::traits::{
+    CachedArchive, LocalPackageMeta, PackageManager, SnapshotBackend, SnapshotInfo,
+    SnapshotProvider,
+};
+
+pub const DEFAULT_SNAPPER_CONFIG: &str = "root";
+pub const DEFAULT_TIMESHIFT_CONF: &str = "/etc/timeshift/timeshift.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SafetyStatus {
+    Safe,
+    SafeWithCoDowngrade,
+    PartialCacheMissing,
+    UnsafeBlocked,
+}
+
+impl SafetyStatus {
+    pub fn tag(&self) -> &'static str {
+        match self {
+            Self::Safe => "[SAFE]",
+            Self::SafeWithCoDowngrade => "[CO-DOWNGRADE]",
+            Self::PartialCacheMissing => "[CACHE-MISS]",
+            Self::UnsafeBlocked => "[BLOCKED]",
+        }
+    }
+
+    pub fn to_rollback_status(&self) -> RollbackStatus {
+        match self {
+            Self::Safe => RollbackStatus::Safe,
+            Self::SafeWithCoDowngrade => RollbackStatus::CoDowngradeRequired,
+            Self::PartialCacheMissing => RollbackStatus::CacheMissing,
+            Self::UnsafeBlocked => RollbackStatus::UnsafeBlocked,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepOp {
+    Eq,
+    Ge,
+    Gt,
+    Le,
+    Lt,
+    Any,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DepSpec<'a> {
+    pub name: &'a str,
+    pub op: DepOp,
+    pub version: Option<&'a str>,
+    pub is_soname: bool,
+}
+
+/// Parse a pacman dependency specification like `libpipewire=1:1.6.12-1`,
+/// `glibc>=2.41`, or `libpipewire-0.3.so=0-64`.
+pub fn parse_dep_spec(spec: &str) -> DepSpec<'_> {
+    let trimmed = spec.trim();
+    let (name, op, version) = if let Some((n, v)) = trimmed.split_once(">=") {
+        (n.trim(), DepOp::Ge, Some(v.trim()))
+    } else if let Some((n, v)) = trimmed.split_once("<=") {
+        (n.trim(), DepOp::Le, Some(v.trim()))
+    } else if let Some((n, v)) = trimmed.split_once('=') {
+        (n.trim(), DepOp::Eq, Some(v.trim()))
+    } else if let Some((n, v)) = trimmed.split_once('>') {
+        (n.trim(), DepOp::Gt, Some(v.trim()))
+    } else if let Some((n, v)) = trimmed.split_once('<') {
+        (n.trim(), DepOp::Lt, Some(v.trim()))
+    } else {
+        (trimmed, DepOp::Any, None)
+    };
+    DepSpec {
+        name,
+        op,
+        version,
+        is_soname: name.contains(".so"),
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RollbackTarget {
+    pub package_name: String,
+    pub target_version: String,
+    pub current_version: Option<String>,
+    pub transaction_id: Option<i64>,
+    pub added_as_co_downgrade: bool,
+    pub reason: String,
+    pub archive_path: Option<PathBuf>,
+    pub arch: Option<String>,
+    pub has_sig: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MissingArchive {
+    pub package_name: String,
+    pub target_version: String,
+    pub expected_pattern: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnresolvedConflict {
+    pub blocker_package: String,
+    pub dependency_spec: String,
+    pub target_package: String,
+    pub target_version: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapshotFallback {
+    pub backend: SnapshotBackend,
+    pub snapshot_id: Option<String>,
+    pub command: Vec<String>,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RollbackPlan {
+    pub status: SafetyStatus,
+    pub targets: Vec<RollbackTarget>,
+    pub newly_installed_to_remove: Vec<String>,
+    pub removed_to_reinstall: Vec<(String, String)>,
+    pub missing_archives: Vec<MissingArchive>,
+    pub unresolved_conflicts: Vec<UnresolvedConflict>,
+    pub warnings: Vec<String>,
+    pub pacman_command: Option<Vec<String>>,
+    pub remove_command: Option<Vec<String>>,
+    pub snapshot_fallback: Option<SnapshotFallback>,
+}
+
+/// Find the best matching cached archive for `(pkg_name, target_version)`,
+/// respecting `preferred_arches` order (e.g. `x86_64_v3` before `x86_64` before `any`)
+/// and preferring signed archives (`.sig`) on ties.
+pub fn find_cached_archive<'a>(
+    archives: &'a [CachedArchive],
+    pkg_name: &str,
+    target_version: &str,
+    preferred_arches: &[String],
+) -> Option<&'a CachedArchive> {
+    let mut matches: Vec<&'a CachedArchive> = archives
+        .iter()
+        .filter(|a| a.package_name == pkg_name && a.version == target_version)
+        .collect();
+    if matches.is_empty() {
+        return None;
+    }
+
+    let arch_rank = |arch: &str| -> usize {
+        if arch == "any" {
+            return preferred_arches.len() + 1;
+        }
+        preferred_arches
+            .iter()
+            .position(|a| a == arch)
+            .unwrap_or(preferred_arches.len())
+    };
+
+    matches.sort_by(|a, b| {
+        b.has_sig
+            .cmp(&a.has_sig)
+            .then_with(|| arch_rank(&a.arch).cmp(&arch_rank(&b.arch)))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    matches.into_iter().next()
+}
+
+/// Build a safe, deterministic rollback plan for a single package using its
+/// most recent transaction delta and sibling packages from that transaction.
+pub fn plan_package_rollback(
+    delta: &PackageDeltaRecord,
+    tx: &TransactionWithDeltas,
+    pkg_mgr: &dyn PackageManager,
+    snapshot_provider: Option<&dyn SnapshotProvider>,
+) -> Result<RollbackPlan> {
+    let target_version = match delta.action {
+        PackageAction::Upgraded | PackageAction::Downgraded | PackageAction::Removed => {
+            delta.old_version.clone().ok_or_else(|| {
+                NadiError::Config(format!(
+                    "No old version recorded for {}",
+                    delta.package_name
+                ))
+            })?
+        }
+        PackageAction::Reinstalled => delta
+            .new_version
+            .clone()
+            .or_else(|| delta.old_version.clone())
+            .ok_or_else(|| {
+                NadiError::Config(format!("No version recorded for {}", delta.package_name))
+            })?,
+        PackageAction::Installed => {
+            return Ok(RollbackPlan {
+                status: SafetyStatus::Safe,
+                targets: Vec::new(),
+                newly_installed_to_remove: vec![delta.package_name.clone()],
+                removed_to_reinstall: Vec::new(),
+                missing_archives: Vec::new(),
+                unresolved_conflicts: Vec::new(),
+                warnings: vec![format!(
+                    "{} was newly installed in TX #{}; rollback removes it instead of downgrading.",
+                    delta.package_name, tx.transaction.id
+                )],
+                pacman_command: None,
+                remove_command: Some(vec![
+                    "sudo".to_string(),
+                    "pacman".to_string(),
+                    "-Rns".to_string(),
+                    delta.package_name.clone(),
+                ]),
+                snapshot_fallback: build_snapshot_fallback(
+                    tx.transaction.pre_snapshot_id.as_deref(),
+                    tx.transaction.snapshot_backend,
+                    snapshot_provider,
+                ),
+            });
+        }
+    };
+
+    let initial = vec![RollbackTarget {
+        package_name: delta.package_name.clone(),
+        target_version,
+        current_version: delta.new_version.clone(),
+        transaction_id: Some(tx.transaction.id),
+        added_as_co_downgrade: false,
+        reason: "requested target".to_string(),
+        archive_path: None,
+        arch: delta.arch.clone(),
+        has_sig: false,
+    }];
+
+    evaluate_rollback_plan(
+        initial,
+        tx,
+        Vec::new(),
+        Vec::new(),
+        pkg_mgr,
+        snapshot_provider,
+    )
+}
+
+/// Build a safe, deterministic rollback plan for an entire transaction.
+pub fn plan_transaction_rollback(
+    tx: &TransactionWithDeltas,
+    pkg_mgr: &dyn PackageManager,
+    snapshot_provider: Option<&dyn SnapshotProvider>,
+) -> Result<RollbackPlan> {
+    let mut initial = Vec::new();
+    let mut newly_installed = Vec::new();
+    let mut removed_to_reinstall = Vec::new();
+
+    for d in &tx.deltas {
+        match d.action {
+            PackageAction::Upgraded | PackageAction::Downgraded => {
+                if let Some(ref old_ver) = d.old_version {
+                    initial.push(RollbackTarget {
+                        package_name: d.package_name.clone(),
+                        target_version: old_ver.clone(),
+                        current_version: d.new_version.clone(),
+                        transaction_id: Some(tx.transaction.id),
+                        added_as_co_downgrade: false,
+                        reason: format!("TX #{} ({})", tx.transaction.id, d.action.as_str()),
+                        archive_path: None,
+                        arch: d.arch.clone(),
+                        has_sig: false,
+                    });
+                }
+            }
+            PackageAction::Removed => {
+                if let Some(ref old_ver) = d.old_version {
+                    removed_to_reinstall.push((d.package_name.clone(), old_ver.clone()));
+                    initial.push(RollbackTarget {
+                        package_name: d.package_name.clone(),
+                        target_version: old_ver.clone(),
+                        current_version: None,
+                        transaction_id: Some(tx.transaction.id),
+                        added_as_co_downgrade: false,
+                        reason: format!("removed in TX #{}", tx.transaction.id),
+                        archive_path: None,
+                        arch: d.arch.clone(),
+                        has_sig: false,
+                    });
+                }
+            }
+            PackageAction::Installed => {
+                newly_installed.push(d.package_name.clone());
+            }
+            PackageAction::Reinstalled => {}
+        }
+    }
+
+    evaluate_rollback_plan(
+        initial,
+        tx,
+        newly_installed,
+        removed_to_reinstall,
+        pkg_mgr,
+        snapshot_provider,
+    )
+}
+
+fn evaluate_rollback_plan(
+    initial_targets: Vec<RollbackTarget>,
+    tx: &TransactionWithDeltas,
+    mut newly_installed: Vec<String>,
+    removed_to_reinstall: Vec<(String, String)>,
+    pkg_mgr: &dyn PackageManager,
+    snapshot_provider: Option<&dyn SnapshotProvider>,
+) -> Result<RollbackPlan> {
+    let conf = pkg_mgr.parse_pacman_conf().unwrap_or_default();
+    let cache_dirs = if conf.cache_dirs.is_empty() {
+        vec![PathBuf::from(crate::config::DEFAULT_CACHE_DIR)]
+    } else {
+        conf.cache_dirs.clone()
+    };
+    let archives = pkg_mgr.scan_cache(&cache_dirs).unwrap_or_default();
+    let local_pkgs = pkg_mgr.local_packages().unwrap_or_default();
+    let preferred_arches = expand_preferred_arches(&conf.architecture);
+
+    let sibling_old_versions: HashMap<&str, &PackageDeltaRecord> = tx
+        .deltas
+        .iter()
+        .filter(|d| {
+            matches!(
+                d.action,
+                PackageAction::Upgraded | PackageAction::Downgraded | PackageAction::Removed
+            ) && d.old_version.is_some()
+        })
+        .map(|d| (d.package_name.as_str(), d))
+        .collect();
+
+    let mut targets: HashMap<String, RollbackTarget> = initial_targets
+        .into_iter()
+        .map(|t| (t.package_name.clone(), t))
+        .collect();
+
+    let mut unresolved_conflicts: Vec<UnresolvedConflict> = Vec::new();
+    let mut unresolved_seen: HashSet<(String, String, String)> = HashSet::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut warned_sonames: HashSet<(String, String)> = HashSet::new();
+
+    let local_by_name: HashMap<&str, &LocalPackageMeta> =
+        local_pkgs.iter().map(|m| (m.name.as_str(), m)).collect();
+
+    // Fixed-point dependency & co-downgrade closure loop.
+    loop {
+        let providers = build_providers_map(&local_pkgs);
+        let mut additions: Vec<RollbackTarget> = Vec::new();
+
+        // (a) Check reverse dependents of every package currently in target set.
+        for pkg in &local_pkgs {
+            if targets.contains_key(&pkg.name) {
+                continue;
+            }
+            for raw_dep in &pkg.depends {
+                let dep = parse_dep_spec(raw_dep);
+                let Some(matching_targets) = matching_target_names(&dep, &providers, &targets)
+                else {
+                    continue;
+                };
+                for target_name in matching_targets {
+                    let target = &targets[&target_name];
+                    if dep.is_soname {
+                        let key = (pkg.name.clone(), dep.name.to_string());
+                        if warned_sonames.insert(key) {
+                            warnings.push(format!(
+                                "SONAME_CHECK_RECOMMENDED: {} depends on {} (provided by {})",
+                                pkg.name, raw_dep, target_name
+                            ));
+                        }
+                        continue;
+                    }
+
+                    let conflict = check_dep_conflict(&dep, &target.target_version, pkg_mgr)?;
+                    if !conflict {
+                        continue;
+                    }
+
+                    if let Some(sibling) = sibling_old_versions.get(pkg.name.as_str()) {
+                        let sib_old = sibling.old_version.clone().unwrap_or_default();
+                        if !targets.contains_key(&pkg.name)
+                            && !additions.iter().any(|a| a.package_name == pkg.name)
+                        {
+                            additions.push(RollbackTarget {
+                                package_name: pkg.name.clone(),
+                                target_version: sib_old,
+                                current_version: sibling.new_version.clone(),
+                                transaction_id: Some(tx.transaction.id),
+                                added_as_co_downgrade: true,
+                                reason: format!(
+                                    "co-downgrade required by {} (depends on {})",
+                                    target_name, raw_dep
+                                ),
+                                archive_path: None,
+                                arch: sibling.arch.clone(),
+                                has_sig: false,
+                            });
+                        }
+                    } else {
+                        let key = (pkg.name.clone(), raw_dep.clone(), target_name.clone());
+                        if unresolved_seen.insert(key) {
+                            unresolved_conflicts.push(UnresolvedConflict {
+                                blocker_package: pkg.name.clone(),
+                                dependency_spec: raw_dep.clone(),
+                                target_package: target_name.clone(),
+                                target_version: target.target_version.clone(),
+                                detail: format!(
+                                    "installed package '{}' requires '{}', but rollback targets {} {}",
+                                    pkg.name, raw_dep, target_name, target.target_version
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // (b) Check forward exact `=` pins of packages in target set toward siblings in the same tx.
+        // Example: pipewire (1:1.6.12-1) depends on libpipewire=1:1.6.12-1; when rolling back
+        // pipewire, libpipewire must also be rolled back atomically.
+        for (target_name, target) in &targets {
+            let Some(meta) = local_by_name.get(target_name.as_str()) else {
+                continue;
+            };
+            for raw_dep in &meta.depends {
+                let dep = parse_dep_spec(raw_dep);
+                if dep.op != DepOp::Eq || dep.is_soname {
+                    continue;
+                }
+                let Some(req_ver) = dep.version else {
+                    continue;
+                };
+                if let Some(sibling) = sibling_old_versions.get(dep.name) {
+                    if sibling.new_version.as_deref() == Some(req_ver)
+                        && !targets.contains_key(dep.name)
+                        && !additions.iter().any(|a| a.package_name == dep.name)
+                    {
+                        let sib_old = sibling.old_version.clone().unwrap_or_default();
+                        additions.push(RollbackTarget {
+                            package_name: dep.name.to_string(),
+                            target_version: sib_old,
+                            current_version: sibling.new_version.clone(),
+                            transaction_id: Some(tx.transaction.id),
+                            added_as_co_downgrade: true,
+                            reason: format!(
+                                "exact sibling pin {}={} from {}",
+                                dep.name, req_ver, target.package_name
+                            ),
+                            archive_path: None,
+                            arch: sibling.arch.clone(),
+                            has_sig: false,
+                        });
+                    }
+                }
+            }
+        }
+
+        if additions.is_empty() {
+            break;
+        }
+        for add in additions {
+            targets.insert(add.package_name.clone(), add);
+        }
+    }
+
+    // Resolve cached archives and `.sig` status for every target.
+    let mut target_list: Vec<RollbackTarget> = targets.into_values().collect();
+    target_list.sort_by(|a, b| a.package_name.cmp(&b.package_name));
+
+    let mut missing_archives = Vec::new();
+    let mut any_co_downgrade = false;
+    let mut touches_kernel_or_gpu = false;
+
+    for t in &mut target_list {
+        if t.added_as_co_downgrade {
+            any_co_downgrade = true;
+        }
+        if t.package_name.starts_with("linux") || t.package_name.starts_with("nvidia") {
+            touches_kernel_or_gpu = true;
+        }
+
+        if let Some(arch) = find_cached_archive(
+            &archives,
+            &t.package_name,
+            &t.target_version,
+            &preferred_arches,
+        ) {
+            t.archive_path = Some(arch.path.clone());
+            t.arch = Some(arch.arch.clone());
+            t.has_sig = arch.has_sig;
+            if !arch.has_sig {
+                warnings.push(format!("Missing signature (.sig): {}", arch.path.display()));
+            }
+        } else {
+            missing_archives.push(MissingArchive {
+                package_name: t.package_name.clone(),
+                target_version: t.target_version.clone(),
+                expected_pattern: format!("{}-{}-*.pkg.tar.zst", t.package_name, t.target_version),
+                reason: t.reason.clone(),
+            });
+        }
+    }
+
+    if touches_kernel_or_gpu {
+        warnings.push(
+            "Kernel/GPU package rollback: verify mkinitcpio hook completes and check bootloader entry before rebooting."
+                .to_string(),
+        );
+    }
+
+    if !removed_to_reinstall.is_empty() {
+        let names: Vec<&str> = removed_to_reinstall
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        warnings.push(format!(
+            "Transaction removed package(s) that must be reinstalled from cache: {}",
+            names.join(", ")
+        ));
+    }
+
+    newly_installed.sort();
+    let remove_command = if !newly_installed.is_empty() {
+        let mut cmd = vec!["sudo".to_string(), "pacman".to_string(), "-Rns".to_string()];
+        cmd.extend(newly_installed.clone());
+        Some(cmd)
+    } else {
+        None
+    };
+
+    let status = if !unresolved_conflicts.is_empty() {
+        SafetyStatus::UnsafeBlocked
+    } else if !missing_archives.is_empty() {
+        SafetyStatus::PartialCacheMissing
+    } else if any_co_downgrade {
+        SafetyStatus::SafeWithCoDowngrade
+    } else {
+        SafetyStatus::Safe
+    };
+
+    // Always generate a SINGLE atomic `pacman -U` invocation when all archives exist.
+    let pacman_command = if missing_archives.is_empty() && !target_list.is_empty() {
+        let mut cmd = vec!["sudo".to_string(), "pacman".to_string(), "-U".to_string()];
+        for t in &target_list {
+            if let Some(ref p) = t.archive_path {
+                cmd.push(p.display().to_string());
+            }
+        }
+        Some(cmd)
+    } else {
+        None
+    };
+
+    let snapshot_fallback = build_snapshot_fallback(
+        tx.transaction.pre_snapshot_id.as_deref(),
+        tx.transaction.snapshot_backend,
+        snapshot_provider,
+    );
+
+    Ok(RollbackPlan {
+        status,
+        targets: target_list,
+        newly_installed_to_remove: newly_installed,
+        removed_to_reinstall,
+        missing_archives,
+        unresolved_conflicts,
+        warnings,
+        pacman_command,
+        remove_command,
+        snapshot_fallback,
+    })
+}
+
+fn expand_preferred_arches(configured: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for arch in configured {
+        if arch == "auto" {
+            for fallback in ["x86_64_v3", "x86_64_v4", "x86_64"] {
+                if !out.iter().any(|x| x == fallback) {
+                    out.push(fallback.to_string());
+                }
+            }
+        } else if !out.iter().any(|x| x == arch) {
+            out.push(arch.clone());
+        }
+    }
+    if out.is_empty() {
+        out.extend(["x86_64_v3".to_string(), "x86_64".to_string()]);
+    }
+    out
+}
+
+fn build_providers_map(local_pkgs: &[LocalPackageMeta]) -> HashMap<&str, Vec<&str>> {
+    let mut map: HashMap<&str, Vec<&str>> = HashMap::new();
+    for pkg in local_pkgs {
+        map.entry(&pkg.name).or_default().push(&pkg.name);
+        for prov in &pkg.provides {
+            let p_name = parse_dep_spec(prov).name;
+            map.entry(p_name).or_default().push(&pkg.name);
+        }
+    }
+    map
+}
+
+fn matching_target_names(
+    dep: &DepSpec<'_>,
+    providers: &HashMap<&str, Vec<&str>>,
+    targets: &HashMap<String, RollbackTarget>,
+) -> Option<Vec<String>> {
+    let owners = providers.get(dep.name)?;
+    let mut matched = Vec::new();
+    for owner in owners {
+        if targets.contains_key(*owner) && !matched.iter().any(|m: &String| m == owner) {
+            matched.push((*owner).to_string());
+        }
+    }
+    if matched.is_empty() {
+        None
+    } else {
+        Some(matched)
+    }
+}
+
+fn check_dep_conflict(
+    dep: &DepSpec<'_>,
+    target_version: &str,
+    pkg_mgr: &dyn PackageManager,
+) -> Result<bool> {
+    let Some(req_ver) = dep.version else {
+        return Ok(false);
+    };
+    let ord = pkg_mgr.vercmp(target_version, req_ver)?;
+    let conflict = match dep.op {
+        DepOp::Eq => ord != Ordering::Equal,
+        DepOp::Ge => ord == Ordering::Less,
+        DepOp::Gt => ord != Ordering::Greater,
+        DepOp::Le => ord == Ordering::Greater,
+        DepOp::Lt => ord != Ordering::Less,
+        DepOp::Any => false,
+    };
+    Ok(conflict)
+}
+
+fn build_snapshot_fallback(
+    pre_snapshot_id: Option<&str>,
+    recorded_backend: Option<SnapshotBackend>,
+    provider: Option<&dyn SnapshotProvider>,
+) -> Option<SnapshotFallback> {
+    if let Some(prov) = provider {
+        let backend = prov.backend_name();
+        let snap_id = pre_snapshot_id.map(ToString::to_string).or_else(|| {
+            prov.list_snapshots()
+                .ok()
+                .and_then(|mut list| list.pop().map(|s| s.id))
+        });
+        let id = snap_id.as_deref().unwrap_or("<SNAPSHOT_ID>");
+        let note = match backend {
+            SnapshotBackend::Snapper => {
+                "Note: /var/lib/nadi/ledger.db lives on /@; run 'nadi sync-log' after rebooting from a snapshot restore.".to_string()
+            }
+            SnapshotBackend::Timeshift => {
+                "Note: Timeshift restores root subvolume; run 'nadi sync-log' after rebooting.".to_string()
+            }
+            SnapshotBackend::None => "No snapshot provider detected.".to_string(),
+        };
+        return Some(SnapshotFallback {
+            backend,
+            snapshot_id: snap_id.clone(),
+            command: prov.rollback_command(id),
+            note,
+        });
+    }
+
+    if let (Some(SnapshotBackend::Snapper), Some(pre)) = (recorded_backend, pre_snapshot_id) {
+        return Some(SnapshotFallback {
+            backend: SnapshotBackend::Snapper,
+            snapshot_id: Some(pre.to_string()),
+            command: vec![
+                "sudo".to_string(),
+                "snapper".to_string(),
+                "-c".to_string(),
+                DEFAULT_SNAPPER_CONFIG.to_string(),
+                "undochange".to_string(),
+                format!("{pre}..0"),
+            ],
+            note: "Snapper pre-snapshot recorded in ledger; run 'nadi sync-log' after restore."
+                .to_string(),
+        });
+    }
+
+    None
+}
+
+/// Format a shell command preview cleanly for TTY output.
+pub fn format_command(cmd: &[String]) -> String {
+    cmd.iter()
+        .map(|arg| {
+            if arg.contains(' ') || arg.contains('\'') {
+                format!("'{}'", arg.replace('\'', "'\\''"))
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Interactive `[y/N]` confirmation prompt (defaults to NO).
+pub fn confirm_interactive(prompt: &str) -> Result<bool> {
+    print!("{prompt} [y/N]: ");
+    io::stdout()
+        .flush()
+        .map_err(|e| NadiError::from_io("stdout", e))?;
+    let mut input = String::new();
+    io::stdin()
+        .read_line(&mut input)
+        .map_err(|e| NadiError::from_io("stdin", e))?;
+    let ans = input.trim().to_ascii_lowercase();
+    Ok(ans == "y" || ans == "yes")
+}
+
+/// Planned section-aware edit to `/etc/pacman.conf` `[options]` `IgnorePkg`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PacmanConfEdit {
+    pub changed: bool,
+    pub previous_ignore_pkg: Vec<String>,
+    pub new_ignore_pkg: Vec<String>,
+    pub updated_content: String,
+    pub diff: String,
+}
+
+/// Strictly section-aware `[options]` `IgnorePkg` editor (`PLAN.md` Section 5.3).
+///
+/// - Never inspects or modifies lines outside `[options]`.
+/// - Never appends `IgnorePkg` at EOF under a repo section.
+/// - Preserves existing user-defined `IgnorePkg` entries across repeated lines.
+/// - Returns an error cleanly if no `[options]` section exists.
+pub fn plan_ignore_pkg_edit(
+    content: &str,
+    add: &[String],
+    remove: &[String],
+) -> Result<PacmanConfEdit> {
+    let lines: Vec<&str> = content.lines().collect();
+    let had_trailing_newline = content.ends_with('\n');
+
+    let mut options_start: Option<usize> = None;
+    let mut options_end: usize = lines.len();
+    let mut in_options = false;
+
+    let mut existing_pkgs: Vec<String> = Vec::new();
+    let mut active_ignore_indices: Vec<usize> = Vec::new();
+    let mut commented_ignore_idx: Option<usize> = None;
+
+    for (idx, &raw) in lines.iter().enumerate() {
+        let trimmed = raw.trim();
+        let code_part = raw.split('#').next().unwrap_or("").trim();
+
+        if code_part.starts_with('[') && code_part.ends_with(']') {
+            if in_options {
+                options_end = idx;
+                in_options = false;
+            } else if code_part.eq_ignore_ascii_case("[options]") && options_start.is_none() {
+                options_start = Some(idx);
+                in_options = true;
+            }
+            continue;
+        }
+
+        if !in_options {
+            continue;
+        }
+
+        if let Some((key, val)) = code_part.split_once('=') {
+            if key.trim() == "IgnorePkg" {
+                active_ignore_indices.push(idx);
+                for pkg in val.split_whitespace() {
+                    if !existing_pkgs.iter().any(|p| p == pkg) {
+                        existing_pkgs.push(pkg.to_string());
+                    }
+                }
+                continue;
+            }
+        }
+
+        if commented_ignore_idx.is_none() && trimmed.starts_with('#') {
+            let uncommented = trimmed.trim_start_matches('#').trim();
+            if let Some((key, _)) = uncommented.split_once('=') {
+                if key.trim() == "IgnorePkg" {
+                    commented_ignore_idx = Some(idx);
+                }
+            }
+        }
+    }
+
+    if options_start.is_none() {
+        return Err(NadiError::Config(
+            "Missing [options] section in pacman.conf; refusing to modify file.".to_string(),
+        ));
+    }
+
+    let remove_set: HashSet<&str> = remove.iter().map(String::as_str).collect();
+    let mut new_pkgs: Vec<String> = existing_pkgs
+        .iter()
+        .filter(|p| !remove_set.contains(p.as_str()))
+        .cloned()
+        .collect();
+    for pkg in add {
+        let trimmed = pkg.trim();
+        if !trimmed.is_empty() && !new_pkgs.iter().any(|p| p == trimmed) {
+            new_pkgs.push(trimmed.to_string());
+        }
+    }
+
+    if new_pkgs == existing_pkgs {
+        return Ok(PacmanConfEdit {
+            changed: false,
+            previous_ignore_pkg: existing_pkgs,
+            new_ignore_pkg: new_pkgs,
+            updated_content: content.to_string(),
+            diff: String::new(),
+        });
+    }
+
+    let replacement_line = if new_pkgs.is_empty() {
+        "#IgnorePkg   =".to_string()
+    } else {
+        format!("IgnorePkg = {}", new_pkgs.join(" "))
+    };
+
+    let mut out_lines: Vec<String> = Vec::with_capacity(lines.len() + 1);
+    let mut diff_lines: Vec<String> = Vec::new();
+    let mut inserted = false;
+
+    // Insert point when no existing active/commented IgnorePkg exists inside [options]:
+    // right before trailing blank lines preceding the next section header (or EOF).
+    let mut insert_at = options_end;
+    if active_ignore_indices.is_empty() && commented_ignore_idx.is_none() {
+        while insert_at > options_start.unwrap() + 1 && lines[insert_at - 1].trim().is_empty() {
+            insert_at -= 1;
+        }
+    }
+
+    for (idx, &raw) in lines.iter().enumerate() {
+        if !active_ignore_indices.is_empty() {
+            if idx == active_ignore_indices[0] {
+                diff_lines.push(format!("- {raw}"));
+                diff_lines.push(format!("+ {replacement_line}"));
+                out_lines.push(replacement_line.clone());
+                inserted = true;
+                continue;
+            }
+            if active_ignore_indices.contains(&idx) {
+                diff_lines.push(format!("- {raw}"));
+                continue;
+            }
+        } else if Some(idx) == commented_ignore_idx {
+            diff_lines.push(format!("- {raw}"));
+            diff_lines.push(format!("+ {replacement_line}"));
+            out_lines.push(replacement_line.clone());
+            inserted = true;
+            continue;
+        } else if idx == insert_at && !inserted {
+            diff_lines.push(format!("+ {replacement_line}"));
+            out_lines.push(replacement_line.clone());
+            inserted = true;
+        }
+
+        out_lines.push(raw.to_string());
+    }
+
+    if !inserted {
+        diff_lines.push(format!("+ {replacement_line}"));
+        out_lines.push(replacement_line);
+    }
+
+    let mut updated_content = out_lines.join("\n");
+    if had_trailing_newline {
+        updated_content.push('\n');
+    }
+
+    Ok(PacmanConfEdit {
+        changed: true,
+        previous_ignore_pkg: existing_pkgs,
+        new_ignore_pkg: new_pkgs,
+        updated_content,
+        diff: diff_lines.join("\n"),
+    })
+}
+
+/// Apply a planned edit atomically: write `<file>.nadi.bak`, write a temp file
+/// in the same directory with mode `0644`, and atomically rename into place.
+pub fn apply_pacman_conf_edit(path: &Path, edit: &PacmanConfEdit) -> Result<PathBuf> {
+    if !edit.changed {
+        return Ok(backup_path_for(path));
+    }
+
+    // Fail cleanly with actionable PermissionDenied if file is not writable.
+    if path.exists() {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .map_err(|e| NadiError::from_io(path, e))?;
+    }
+
+    let backup_path = backup_path_for(path);
+    fs::copy(path, &backup_path).map_err(|e| NadiError::from_io(&backup_path, e))?;
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("pacman.conf");
+    let tmp_path = parent.join(format!(".{fname}.nadi.tmp.{}", std::process::id()));
+
+    {
+        let mut file = fs::File::create(&tmp_path).map_err(|e| NadiError::from_io(&tmp_path, e))?;
+        file.write_all(edit.updated_content.as_bytes())
+            .map_err(|e| NadiError::from_io(&tmp_path, e))?;
+        file.sync_all()
+            .map_err(|e| NadiError::from_io(&tmp_path, e))?;
+    }
+
+    set_file_mode_0644(&tmp_path);
+    fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        NadiError::from_io(path, e)
+    })?;
+
+    Ok(backup_path)
+}
+
+fn backup_path_for(path: &Path) -> PathBuf {
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("pacman.conf");
+    path.with_file_name(format!("{fname}.nadi.bak"))
+}
+
+#[cfg(unix)]
+fn set_file_mode_0644(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::metadata(path) {
+        let mut perms = meta.permissions();
+        perms.set_mode(0o644);
+        let _ = fs::set_permissions(path, perms);
+    }
+}
+
+#[cfg(not(unix))]
+fn set_file_mode_0644(_path: &Path) {}
+
+/// Read-only Snapper snapshot provider (`snapper --jsonout --iso`).
+#[derive(Debug, Clone)]
+pub struct RealSnapperProvider {
+    config: String,
+}
+
+impl RealSnapperProvider {
+    pub fn new(config: impl Into<String>) -> Self {
+        Self {
+            config: config.into(),
+        }
+    }
+
+    pub fn is_available(config: &str) -> bool {
+        let conf_path = PathBuf::from(format!("/etc/snapper/configs/{config}"));
+        conf_path.exists() && binary_exists("snapper")
+    }
+}
+
+impl SnapshotProvider for RealSnapperProvider {
+    fn backend_name(&self) -> SnapshotBackend {
+        SnapshotBackend::Snapper
+    }
+
+    fn list_snapshots(&self) -> Result<Vec<SnapshotInfo>> {
+        let args = [
+            "--jsonout",
+            "--iso",
+            "-c",
+            &self.config,
+            "list",
+            "--columns",
+            "number,type,pre-number,date,description",
+        ];
+
+        let output = Command::new("snapper").args(args).output();
+        let out = match output {
+            Ok(o) if o.status.success() => o,
+            Ok(_) => {
+                // Retry with --no-dbus for raw TTY / chroot environments without D-Bus.
+                match Command::new("snapper").arg("--no-dbus").args(args).output() {
+                    Ok(o) if o.status.success() => o,
+                    Ok(o) => {
+                        let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                        return Err(NadiError::Config(format!("snapper list failed: {stderr}")));
+                    }
+                    Err(e) => return Err(NadiError::from_io("snapper", e)),
+                }
+            }
+            Err(e) => return Err(NadiError::from_io("snapper", e)),
+        };
+
+        let text = String::from_utf8_lossy(&out.stdout);
+        Ok(parse_snapper_json(&text))
+    }
+
+    fn rollback_command(&self, snapshot_id: &str) -> Vec<String> {
+        vec![
+            "sudo".to_string(),
+            "snapper".to_string(),
+            "-c".to_string(),
+            self.config.clone(),
+            "undochange".to_string(),
+            format!("{snapshot_id}..0"),
+        ]
+    }
+}
+
+/// Read-only Timeshift Btrfs snapshot provider.
+#[derive(Debug, Default, Clone)]
+pub struct RealTimeshiftProvider;
+
+impl RealTimeshiftProvider {
+    pub fn is_available(config_path: &Path) -> bool {
+        if !binary_exists("timeshift") {
+            return false;
+        }
+        let Ok(content) = fs::read_to_string(config_path) else {
+            return false;
+        };
+        parse_timeshift_config_enabled(&content)
+    }
+}
+
+impl SnapshotProvider for RealTimeshiftProvider {
+    fn backend_name(&self) -> SnapshotBackend {
+        SnapshotBackend::Timeshift
+    }
+
+    fn list_snapshots(&self) -> Result<Vec<SnapshotInfo>> {
+        let output = Command::new("timeshift")
+            .arg("--list")
+            .output()
+            .map_err(|e| NadiError::from_io("timeshift", e))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(NadiError::Config(format!(
+                "timeshift --list failed: {stderr}"
+            )));
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        Ok(parse_timeshift_list(&text))
+    }
+
+    fn rollback_command(&self, snapshot_id: &str) -> Vec<String> {
+        vec![
+            "sudo".to_string(),
+            "timeshift".to_string(),
+            "--restore".to_string(),
+            "--snapshot".to_string(),
+            snapshot_id.to_string(),
+        ]
+    }
+}
+
+/// Detect the first available read-only snapshot provider on the host (never panics).
+pub fn detect_snapshot_provider() -> Option<Box<dyn SnapshotProvider>> {
+    if RealSnapperProvider::is_available(DEFAULT_SNAPPER_CONFIG) {
+        return Some(Box::new(RealSnapperProvider::new(DEFAULT_SNAPPER_CONFIG)));
+    }
+    let ts_conf = Path::new(DEFAULT_TIMESHIFT_CONF);
+    if RealTimeshiftProvider::is_available(ts_conf) {
+        return Some(Box::new(RealTimeshiftProvider));
+    }
+    None
+}
+
+/// Parse `snapper --jsonout --iso list` JSON output (supports object-keyed or array form).
+pub fn parse_snapper_json(input: &str) -> Vec<SnapshotInfo> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return Vec::new();
+    };
+    let arr = match val {
+        Value::Array(a) => a,
+        Value::Object(map) => map
+            .values()
+            .find_map(|v| v.as_array().cloned())
+            .unwrap_or_default(),
+        _ => return Vec::new(),
+    };
+
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let num = match obj.get("number") {
+            Some(Value::Number(n)) => n.to_string(),
+            Some(Value::String(s)) => s.clone(),
+            _ => continue,
+        };
+        let pre_number = obj.get("pre-number").and_then(|v| match v {
+            Value::Number(n) => Some(n.to_string()),
+            Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            _ => None,
+        });
+        let get_str = |k: &str| {
+            obj.get(k)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        };
+        out.push(SnapshotInfo {
+            id: num,
+            snapshot_type: get_str("type"),
+            pre_number,
+            date: get_str("date"),
+            description: get_str("description"),
+        });
+    }
+    out
+}
+
+/// Parse `/etc/timeshift/timeshift.json` to check if Btrfs mode is configured.
+pub fn parse_timeshift_config_enabled(input: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<Value>(input) else {
+        return false;
+    };
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    let has_uuid = obj
+        .get("backup_device_uuid")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let is_btrfs = obj
+        .get("default_type")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("btrfs"))
+        || obj
+            .get("btrfs_mode")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+    has_uuid && is_btrfs
+}
+
+/// Parse tabular `timeshift --list` output into [`SnapshotInfo`] entries.
+pub fn parse_timeshift_list(input: &str) -> Vec<SnapshotInfo> {
+    let mut out = Vec::new();
+    for line in input.lines() {
+        let trimmed = line.trim();
+        if !trimmed.contains('>') {
+            continue;
+        }
+        let Some((_, rest)) = trimmed.split_once('>') else {
+            continue;
+        };
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let name = parts[0];
+        let tag = parts[1];
+        let description = if parts.len() > 2 {
+            parts[2..].join(" ")
+        } else {
+            String::new()
+        };
+        out.push(SnapshotInfo {
+            id: name.to_string(),
+            snapshot_type: tag.to_string(),
+            pre_number: None,
+            date: name.to_string(),
+            description,
+        });
+    }
+    out
+}
+
+fn binary_exists(name: &str) -> bool {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| dir.join(name).is_file())
+}

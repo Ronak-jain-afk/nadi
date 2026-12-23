@@ -1,0 +1,37 @@
+[package]
+name = "nadi"
+version = "0.1.0"
+edition = "2021"
+description = "TTY-first diagnostic and recovery tool for Arch-based rolling-release Linux"
+license-file = "LICENSE"
+repository = "https://github.com/Ronak-jain-afk/nadi"
+homepage = "https://github.com/Ronak-jain-afk/nadi"
+readme = "README.md"
+keywords = ["arch", "linux", "pacman", "tui", "diagnostics"]
+categories = ["command-line-utilities", "os::linux-apis"]
+rust-version = "1.80"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
+[features]
+default = ["llm"]
+llm = ["dep:ureq"]
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+crossterm = "0.29"
+jiff = "1.0"
+ratatui = "0.30"
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+ureq = { version = "3.6", default-features = false, features = ["json"], optional = true }
+
+[dev-dependencies]
+tempfile = "3"

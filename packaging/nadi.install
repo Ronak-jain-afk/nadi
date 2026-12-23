@@ -1,0 +1,15 @@
+post_install() {
+  cat <<'EOF'
+==> Nadi installed!
+    1. Seed existing pacman history into the ledger:
+         sudo nadi sync-log
+    2. Enable the zero-polling post-boot watchdog timer:
+         sudo systemctl enable --now nadi-watchdog.timer
+    3. Inspect system health anytime (even in a raw TTY, Ctrl+Alt+F3):
+         nadi
+EOF
+}
+
+post_upgrade() {
+  echo "==> Nadi upgraded. Run 'sudo systemctl daemon-reload' if systemd units changed."
+}

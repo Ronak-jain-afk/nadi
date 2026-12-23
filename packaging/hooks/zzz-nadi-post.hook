@@ -1,0 +1,12 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = *
+
+[Action]
+Description = Recording completed transaction deltas for Nadi...
+When = PostTransaction
+Exec = /usr/bin/nadi record post
+NeedsTargets

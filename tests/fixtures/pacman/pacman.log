@@ -1,0 +1,33 @@
+[2026-12-20T10:00:00+0530] [PACMAN] Running 'pacman -Syu'
+[2026-12-20T10:00:01+0530] [ALPM] running '01-nadi-pre.hook'...
+[2026-12-20T10:00:01+0530] [ALPM] running '05-snap-pac-pre.hook'...
+[2026-12-20T10:00:02+0530] [ALPM-SCRIPTLET] ==> root: 71
+[2026-12-20T10:00:03+0530] [ALPM] transaction started
+[2026-12-20T10:00:04+0530] [ALPM] upgraded libpipewire (1:1.6.11-1 -> 1:1.6.12-1)
+[2026-12-20T10:00:04+0530] [ALPM] upgraded pipewire (1:1.6.11-1 -> 1:1.6.12-1)
+[2026-12-20T10:00:04+0530] [ALPM] upgraded pipewire-pulse (1:1.6.11-1 -> 1:1.6.12-1)
+[2026-12-20T10:00:05+0530] [ALPM] upgraded firefox (145.0.1-1 -> 145.0.2-1)
+[2026-12-20T10:00:05+0530] [ALPM] upgraded linux-cachyos (6.18.1-1 -> 6.18.1-2)
+[2026-12-20T10:00:06+0530] [ALPM] transaction completed
+[2026-12-20T10:00:07+0530] [ALPM] running 'zz-snap-pac-post.hook'...
+[2026-12-20T10:00:08+0530] [ALPM-SCRIPTLET] ==> root: 72
+[2026-12-20T10:00:08+0530] [ALPM] running 'zzz-nadi-post.hook'...
+[2026-12-21T09:15:00+0530] [PACMAN] Running 'pacman -S htop'
+[2026-12-21T09:15:01+0530] [ALPM] transaction started
+[2026-12-21T09:15:02+0530] [ALPM] installed htop (3.4.0-1)
+[2026-12-21T09:15:02+0530] [ALPM] reinstalled glibc (2.41-2)
+[2026-12-21T09:15:02+0530] [ALPM] removed old-tool (0.9.1-1)
+[2026-12-21T09:15:03+0530] [ALPM] transaction completed
+[2026-12-22T14:30:00+0530] [PACMAN] Running 'pacman -U /var/cache/pacman/pkg/mesa-1:25.1.0-1-x86_64.pkg.tar.zst'
+[2026-12-22T14:30:01+0530] [ALPM] running '05-snap-pac-pre.hook'...
+[2026-12-22T14:30:02+0530] [ALPM-SCRIPTLET] ==> home: 12
+[2026-12-22T14:30:02+0530] [ALPM-SCRIPTLET] ==> root: 73
+[2026-12-22T14:30:03+0530] [ALPM] transaction started
+[2026-12-22T14:30:04+0530] [ALPM] downgraded mesa (2:25.2.0-1 -> 1:25.1.0-1)
+[2026-12-22T14:30:05+0530] [ALPM] transaction completed
+[2026-12-22T14:30:06+0530] [ALPM] running 'zz-snap-pac-post.hook'...
+[2026-12-22T14:30:07+0530] [ALPM-SCRIPTLET] ==> home: 13
+[2026-12-22T14:30:07+0530] [ALPM-SCRIPTLET] ==> root: 74
+[2026-12-23T08:00:00+0530] [PACMAN] Running 'pacman -S broken-pkg'
+[2026-12-23T08:00:01+0530] [ALPM] transaction started
+[2026-12-23T08:00:02+0530] [ALPM] upgraded systemd (261.1-1 -> 262.0-1)

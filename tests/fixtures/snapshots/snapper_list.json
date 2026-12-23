@@ -1,0 +1,25 @@
+{
+  "root": [
+    {
+      "number": 0,
+      "type": "single",
+      "pre-number": null,
+      "date": "",
+      "description": "current"
+    },
+    {
+      "number": 71,
+      "type": "pre",
+      "pre-number": null,
+      "date": "2026-12-20 10:00:02",
+      "description": "pacman -Syu"
+    },
+    {
+      "number": 72,
+      "type": "post",
+      "pre-number": 71,
+      "date": "2026-12-20 10:00:08",
+      "description": "pipewire libpipewire pipewire-pulse"
+    }
+  ]
+}

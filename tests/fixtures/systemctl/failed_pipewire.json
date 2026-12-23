@@ -1,0 +1,13 @@
+[
+  {
+    "unit": "pipewire-pulse.service",
+    "load": "loaded",
+    "active": "failed",
+    "sub": "failed",
+    "description": "PipeWire PulseAudio",
+    "following": "",
+    "job_queued": false,
+    "job_type": "",
+    "job_path": ""
+  }
+]

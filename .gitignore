@@ -1,0 +1,48 @@
+# Rust build outputs
+/target/
+*.pdb
+*.orig
+*.bk
+
+# Local planning and agent instruction docs
+PLAN.md
+AGENTS.md
+
+# Packaging / AUR build artifacts
+packaging/src/
+packaging/pkg/
+packaging/*.pkg.tar.*
+packaging/*.tar.gz
+packaging/*.zip
+*.nadi.bak
+*.nadi.tmp.*
+
+# Local SQLite databases and runtime artifacts
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Logs (keep test fixture pacman.log)
+/*.log
+*.log
+!tests/fixtures/**
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Editor and IDE files
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.#*
+
+# OS artifacts
+.DS_Store
+Thumbs.db

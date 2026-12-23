@@ -1,0 +1,12 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Package
+Target = *
+
+[Action]
+Description = Recording pre-transaction state for Nadi...
+When = PreTransaction
+Exec = /usr/bin/nadi record pre
+NeedsTargets

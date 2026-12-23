@@ -1,0 +1,13 @@
+[
+  {
+    "unit": "nvidia-persistenced.service",
+    "load": "loaded",
+    "active": "failed",
+    "sub": "failed",
+    "description": "NVIDIA Persistence Daemon",
+    "following": "",
+    "job_queued": false,
+    "job_type": "",
+    "job_path": ""
+  }
+]

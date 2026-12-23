@@ -1,0 +1,12 @@
+%NAME%
+pipewire-audio
+
+%VERSION%
+1:1.6.12-1
+
+%ARCH%
+x86_64
+
+%DEPENDS%
+pipewire=1:1.6.12-1
+libpipewire=1:1.6.12-1

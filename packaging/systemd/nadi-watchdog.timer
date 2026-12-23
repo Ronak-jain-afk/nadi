@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Nadi Boot Health Watchdog Once After Boot
+
+[Timer]
+OnBootSec=45s
+AccuracySec=5s
+Persistent=false
+Unit=nadi-watchdog.service
+
+[Install]
+WantedBy=timers.target

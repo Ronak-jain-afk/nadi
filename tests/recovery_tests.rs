@@ -1,0 +1,477 @@
+use std::cmp::Ordering;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use nadi::correlator::BlameReport;
+use nadi::db::{
+    BaselineSource, BumpClass, HealthStatus, LedgerDb, NewPackageDelta, PackageAction,
+    SyncLogTransaction, TransactionStatus,
+};
+use nadi::error::Result;
+use nadi::recovery::{
+    apply_pacman_conf_edit, find_cached_archive, parse_dep_spec, parse_snapper_json,
+    parse_timeshift_config_enabled, parse_timeshift_list, plan_ignore_pkg_edit,
+    plan_package_rollback, DepOp, SafetyStatus,
+};
+use nadi::sys::{parse_pacman_conf_str, read_local_db, vercmp_fallback, RealPackageManager};
+use nadi::traits::{
+    CachedArchive, LocalPackageMeta, PackageManager, PacmanConfig, SnapshotBackend, SnapshotInfo,
+    SnapshotProvider,
+};
+use nadi::tui::render_app;
+use nadi::tui::state::{AppState, ConfirmAction, Tab};
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
+use tempfile::TempDir;
+
+struct MockRecoveryPkgMgr {
+    conf: PacmanConfig,
+    local_pkgs: Vec<LocalPackageMeta>,
+    archives: Vec<CachedArchive>,
+}
+
+impl PackageManager for MockRecoveryPkgMgr {
+    fn parse_pacman_conf(&self) -> Result<PacmanConfig> {
+        Ok(self.conf.clone())
+    }
+    fn query_owner(&self, _path: &Path) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn unit_fragment_path(&self, _unit: &str, _is_user: bool) -> Result<Option<PathBuf>> {
+        Ok(None)
+    }
+    fn local_packages(&self) -> Result<Vec<LocalPackageMeta>> {
+        Ok(self.local_pkgs.clone())
+    }
+    fn reverse_deps(&self, pkg: &str, depth: usize) -> Result<Vec<String>> {
+        Ok(nadi::sys::compute_reverse_deps(
+            &self.local_pkgs,
+            pkg,
+            depth,
+        ))
+    }
+    fn vercmp(&self, a: &str, b: &str) -> Result<Ordering> {
+        Ok(vercmp_fallback(a, b))
+    }
+    fn scan_cache(&self, _cache_dirs: &[PathBuf]) -> Result<Vec<CachedArchive>> {
+        Ok(self.archives.clone())
+    }
+}
+
+struct MockSnapshotProvider {
+    backend: SnapshotBackend,
+    snaps: Vec<SnapshotInfo>,
+}
+
+impl SnapshotProvider for MockSnapshotProvider {
+    fn backend_name(&self) -> SnapshotBackend {
+        self.backend
+    }
+    fn list_snapshots(&self) -> Result<Vec<SnapshotInfo>> {
+        Ok(self.snaps.clone())
+    }
+    fn rollback_command(&self, id: &str) -> Vec<String> {
+        vec![
+            "sudo".into(),
+            "snapper".into(),
+            "-c".into(),
+            "root".into(),
+            "undochange".into(),
+            format!("{id}..0"),
+        ]
+    }
+}
+
+fn fixture_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+}
+
+fn seed_pipewire_tx(dir: &TempDir) -> (LedgerDb, i64) {
+    let db = LedgerDb::open_read_write(dir.path().join("ledger.db")).unwrap();
+    let tx_id = db
+        .insert_sync_log_transaction(&SyncLogTransaction {
+            status: TransactionStatus::Completed,
+            pacman_cmd: Some("pacman -Syu".into()),
+            started_at: "2026-12-20T10:00:00Z".into(),
+            completed_at: Some("2026-12-20T10:00:08Z".into()),
+            log_path: "/var/log/pacman.log".into(),
+            log_offset_start: 0,
+            log_offset_end: Some(500),
+            snapshot_backend: Some(SnapshotBackend::Snapper),
+            pre_snapshot_id: Some("71".into()),
+            post_snapshot_id: Some("72".into()),
+            deltas: vec![
+                NewPackageDelta {
+                    package_name: "pipewire".into(),
+                    action: PackageAction::Upgraded,
+                    old_version: Some("1:1.6.11-1".into()),
+                    new_version: Some("1:1.6.12-1".into()),
+                    arch: Some("x86_64".into()),
+                    cached_old_path: None,
+                    cached_new_path: None,
+                    bump_class: BumpClass::Minor,
+                },
+                NewPackageDelta {
+                    package_name: "libpipewire".into(),
+                    action: PackageAction::Upgraded,
+                    old_version: Some("1:1.6.11-1".into()),
+                    new_version: Some("1:1.6.12-1".into()),
+                    arch: Some("x86_64".into()),
+                    cached_old_path: None,
+                    cached_new_path: None,
+                    bump_class: BumpClass::Minor,
+                },
+                NewPackageDelta {
+                    package_name: "pipewire-pulse".into(),
+                    action: PackageAction::Upgraded,
+                    old_version: Some("1:1.6.11-1".into()),
+                    new_version: Some("1:1.6.12-1".into()),
+                    arch: Some("x86_64".into()),
+                    cached_old_path: None,
+                    cached_new_path: None,
+                    bump_class: BumpClass::Minor,
+                },
+                NewPackageDelta {
+                    package_name: "pipewire-audio".into(),
+                    action: PackageAction::Upgraded,
+                    old_version: Some("1:1.6.11-1".into()),
+                    new_version: Some("1:1.6.12-1".into()),
+                    arch: Some("x86_64".into()),
+                    cached_old_path: None,
+                    cached_new_path: None,
+                    bump_class: BumpClass::Minor,
+                },
+            ],
+        })
+        .unwrap()
+        .expect("tx inserted");
+    (db, tx_id)
+}
+
+#[test]
+fn cache_scanner_parses_multi_arch_and_sig_flags() {
+    let cache_dir = fixture_dir().join("pacman/cache");
+    let mgr = RealPackageManager::default();
+    let archives = mgr.scan_cache(std::slice::from_ref(&cache_dir)).unwrap();
+
+    // Expect 4 archives (.sig ignored as archive itself).
+    assert_eq!(archives.len(), 4);
+
+    let pw = find_cached_archive(
+        &archives,
+        "pipewire",
+        "1:1.6.11-1",
+        &["x86_64_v3".into(), "x86_64".into()],
+    )
+    .unwrap();
+    assert!(pw.has_sig);
+    assert_eq!(pw.arch, "x86_64");
+
+    let alsa = find_cached_archive(
+        &archives,
+        "alsa-card-profiles",
+        "1:1.6.11-1",
+        &["x86_64_v3".into(), "x86_64".into()],
+    )
+    .unwrap();
+    assert!(!alsa.has_sig);
+    assert_eq!(alsa.arch, "x86_64_v3");
+}
+
+#[test]
+fn parse_dep_spec_handles_exact_min_and_soname() {
+    let eq = parse_dep_spec("libpipewire=1:1.6.12-1");
+    assert_eq!(eq.name, "libpipewire");
+    assert_eq!(eq.op, DepOp::Eq);
+    assert_eq!(eq.version, Some("1:1.6.12-1"));
+    assert!(!eq.is_soname);
+
+    let ge = parse_dep_spec("glibc>=2.41");
+    assert_eq!(ge.name, "glibc");
+    assert_eq!(ge.op, DepOp::Ge);
+    assert_eq!(ge.version, Some("2.41"));
+
+    let so = parse_dep_spec("libpipewire-0.3.so=0-64");
+    assert!(so.is_soname);
+    assert_eq!(so.name, "libpipewire-0.3.so");
+}
+
+#[test]
+fn pipewire_co_downgrade_closure_is_safe_when_all_archives_cached() {
+    let dir = TempDir::new().unwrap();
+    let (db, tx_id) = seed_pipewire_tx(&dir);
+    let txw = db.get_transaction_with_deltas(tx_id).unwrap().unwrap();
+    let pw_delta = txw
+        .deltas
+        .iter()
+        .find(|d| d.package_name == "pipewire")
+        .unwrap();
+
+    let local_pkgs = read_local_db(&fixture_dir().join("pacman/local_db")).unwrap();
+    let mut archives = RealPackageManager::default()
+        .scan_cache(&[fixture_dir().join("pacman/cache")])
+        .unwrap();
+    // Add the 4th sibling archive in-memory so the full closure is present.
+    archives.push(CachedArchive {
+        package_name: "pipewire-audio".into(),
+        version: "1:1.6.11-1".into(),
+        arch: "x86_64".into(),
+        path: PathBuf::from("/var/cache/pacman/pkg/pipewire-audio-1:1.6.11-1-x86_64.pkg.tar.zst"),
+        has_sig: true,
+    });
+
+    let mgr = MockRecoveryPkgMgr {
+        conf: PacmanConfig {
+            cache_dirs: vec![PathBuf::from("/var/cache/pacman/pkg")],
+            ignore_pkg: Vec::new(),
+            architecture: vec!["x86_64_v3".into(), "x86_64".into()],
+        },
+        local_pkgs,
+        archives,
+    };
+
+    let plan = plan_package_rollback(pw_delta, &txw, &mgr, None).unwrap();
+    assert_eq!(plan.status, SafetyStatus::SafeWithCoDowngrade);
+    assert_eq!(plan.targets.len(), 4);
+    assert!(plan.missing_archives.is_empty());
+    assert!(plan.unresolved_conflicts.is_empty());
+
+    // Single atomic pacman -U command containing all 4 archives.
+    let cmd = plan.pacman_command.expect("atomic command present");
+    assert_eq!(&cmd[..3], &["sudo", "pacman", "-U"]);
+    assert_eq!(cmd.len(), 7);
+}
+
+#[test]
+fn pipewire_missing_sibling_archive_reports_partial_cache_missing_with_snapshot_fallback() {
+    let dir = TempDir::new().unwrap();
+    let (db, tx_id) = seed_pipewire_tx(&dir);
+    let txw = db.get_transaction_with_deltas(tx_id).unwrap().unwrap();
+    let pw_delta = txw
+        .deltas
+        .iter()
+        .find(|d| d.package_name == "pipewire")
+        .unwrap();
+
+    // Fixture cache intentionally lacks pipewire-audio-1:1.6.11-1.
+    let local_pkgs = read_local_db(&fixture_dir().join("pacman/local_db")).unwrap();
+    let archives = RealPackageManager::default()
+        .scan_cache(&[fixture_dir().join("pacman/cache")])
+        .unwrap();
+    let mgr = MockRecoveryPkgMgr {
+        conf: PacmanConfig::default(),
+        local_pkgs,
+        archives,
+    };
+    let snap = MockSnapshotProvider {
+        backend: SnapshotBackend::Snapper,
+        snaps: vec![],
+    };
+
+    let plan = plan_package_rollback(pw_delta, &txw, &mgr, Some(&snap)).unwrap();
+    assert_eq!(plan.status, SafetyStatus::PartialCacheMissing);
+    assert!(plan.pacman_command.is_none());
+    assert_eq!(plan.missing_archives.len(), 1);
+    assert_eq!(plan.missing_archives[0].package_name, "pipewire-audio");
+
+    let fb = plan.snapshot_fallback.expect("snapshot fallback present");
+    assert_eq!(fb.backend, SnapshotBackend::Snapper);
+    assert_eq!(fb.snapshot_id.as_deref(), Some("71"));
+    assert!(fb.command.contains(&"71..0".to_string()));
+}
+
+#[test]
+fn unresolved_external_dep_marks_rollback_unsafe_blocked() {
+    let dir = TempDir::new().unwrap();
+    let (db, tx_id) = seed_pipewire_tx(&dir);
+    let txw = db.get_transaction_with_deltas(tx_id).unwrap().unwrap();
+    let pw_delta = txw
+        .deltas
+        .iter()
+        .find(|d| d.package_name == "pipewire")
+        .unwrap();
+
+    let mut local_pkgs = read_local_db(&fixture_dir().join("pacman/local_db")).unwrap();
+    // External package NOT in the transaction pins pipewire>=1:1.6.12-1.
+    local_pkgs.push(LocalPackageMeta {
+        name: "external-audio-app".into(),
+        version: "2.0.0-1".into(),
+        arch: Some("x86_64".into()),
+        depends: vec!["pipewire>=1:1.6.12-1".into()],
+        provides: vec![],
+        replaces: vec![],
+    });
+
+    let mgr = MockRecoveryPkgMgr {
+        conf: PacmanConfig::default(),
+        local_pkgs,
+        archives: vec![],
+    };
+
+    let plan = plan_package_rollback(pw_delta, &txw, &mgr, None).unwrap();
+    assert_eq!(plan.status, SafetyStatus::UnsafeBlocked);
+    assert!(!plan.unresolved_conflicts.is_empty());
+    assert_eq!(
+        plan.unresolved_conflicts[0].blocker_package,
+        "external-audio-app"
+    );
+}
+
+#[test]
+fn pacman_conf_ignore_pkg_edit_is_section_aware_and_preserves_user_pins() {
+    let fixture = fs::read_to_string(fixture_dir().join("pacman/pacman.conf")).unwrap();
+    let parsed = parse_pacman_conf_str(&fixture);
+    assert_eq!(parsed.ignore_pkg, vec!["linux-lts"]);
+    assert_eq!(parsed.architecture, vec!["x86_64_v3", "x86_64"]);
+
+    // 1. Add pipewire & libpipewire while preserving existing linux-lts.
+    let edit =
+        plan_ignore_pkg_edit(&fixture, &["pipewire".into(), "libpipewire".into()], &[]).unwrap();
+    assert!(edit.changed);
+    assert_eq!(
+        edit.new_ignore_pkg,
+        vec!["linux-lts", "pipewire", "libpipewire"]
+    );
+    assert!(edit.diff.contains("- IgnorePkg   = linux-lts"));
+    assert!(edit
+        .diff
+        .contains("+ IgnorePkg = linux-lts pipewire libpipewire"));
+
+    // Verify edit stayed inside [options] before [cachyos-v3].
+    let opt_pos = edit.updated_content.find("[options]").unwrap();
+    let repo_pos = edit.updated_content.find("[cachyos-v3]").unwrap();
+    let ignore_pos = edit.updated_content.find("IgnorePkg = linux-lts").unwrap();
+    assert!(opt_pos < ignore_pos && ignore_pos < repo_pos);
+
+    // 2. Unpin only pipewire; linux-lts and libpipewire remain intact.
+    let unpin = plan_ignore_pkg_edit(&edit.updated_content, &[], &["pipewire".into()]).unwrap();
+    assert_eq!(unpin.new_ignore_pkg, vec!["linux-lts", "libpipewire"]);
+
+    // 3. No active or commented IgnorePkg line: insert inside [options], never at EOF under [multilib].
+    let minimal = "[options]\nHoldPkg = pacman\n\n[core]\nInclude = x\n\n[multilib]\nInclude = y\n";
+    let inserted = plan_ignore_pkg_edit(minimal, &["mesa".into()], &[]).unwrap();
+    let ins_pos = inserted.updated_content.find("IgnorePkg = mesa").unwrap();
+    let core_pos = inserted.updated_content.find("[core]").unwrap();
+    assert!(ins_pos < core_pos);
+
+    // 4. Repeated IgnorePkg lines + commented fallback.
+    let repeated = "[options]\nIgnorePkg = foo\nIgnorePkg = bar baz\n[core]\nInclude = x\n";
+    let merged = plan_ignore_pkg_edit(repeated, &["qux".into()], &["bar".into()]).unwrap();
+    assert_eq!(merged.new_ignore_pkg, vec!["foo", "baz", "qux"]);
+    assert_eq!(merged.updated_content.matches("IgnorePkg =").count(), 1);
+
+    // 5. Missing [options] section errors cleanly.
+    let broken = "[core]\nInclude = /etc/pacman.d/mirrorlist\n";
+    assert!(plan_ignore_pkg_edit(broken, &["mesa".into()], &[]).is_err());
+
+    // 6. Atomic apply creates .nadi.bak and preserves content.
+    let dir = TempDir::new().unwrap();
+    let conf_path = dir.path().join("pacman.conf");
+    fs::write(&conf_path, &fixture).unwrap();
+    let bak = apply_pacman_conf_edit(&conf_path, &edit).unwrap();
+    assert!(bak.exists());
+    assert_eq!(fs::read_to_string(&bak).unwrap(), fixture);
+    assert_eq!(
+        fs::read_to_string(&conf_path).unwrap(),
+        edit.updated_content
+    );
+}
+
+#[test]
+fn snapshot_fixture_parsers_handle_snapper_and_timeshift() {
+    let snapper_raw =
+        fs::read_to_string(fixture_dir().join("snapshots/snapper_list.json")).unwrap();
+    let snaps = parse_snapper_json(&snapper_raw);
+    assert_eq!(snaps.len(), 3);
+    assert_eq!(snaps[1].id, "71");
+    assert_eq!(snaps[2].pre_number.as_deref(), Some("71"));
+
+    let ts_conf = fs::read_to_string(fixture_dir().join("snapshots/timeshift.json")).unwrap();
+    assert!(parse_timeshift_config_enabled(&ts_conf));
+    assert!(!parse_timeshift_config_enabled(
+        "{\"default_type\": \"rsync\"}"
+    ));
+
+    let ts_list = fs::read_to_string(fixture_dir().join("snapshots/timeshift_list.txt")).unwrap();
+    let ts_snaps = parse_timeshift_list(&ts_list);
+    assert_eq!(ts_snaps.len(), 2);
+    assert_eq!(ts_snaps[0].id, "2026-12-20_10-00-00");
+    assert_eq!(ts_snaps[0].snapshot_type, "O");
+}
+
+#[test]
+fn tui_renders_all_tabs_and_modal_cleanly_at_80x24_ascii_only() {
+    let dir = TempDir::new().unwrap();
+    let (db, _tx_id) = seed_pipewire_tx(&dir);
+    let txs = db.list_transactions_with_deltas(10).unwrap();
+
+    let blame = BlameReport {
+        boot_id: "boot-1234567890".into(),
+        kernel_version: "6.18.1-cachyos".into(),
+        health_status: HealthStatus::Regressed,
+        baseline_source: BaselineSource::DbHistory,
+        failed_units: vec![],
+        new_errors: vec![],
+        suspects: vec![],
+        persisted: false,
+        window_tx_count: 1,
+    };
+
+    let mut state = AppState::new(
+        dir.path().join("ledger.db"),
+        PathBuf::from("/etc/pacman.conf"),
+        txs,
+        blame,
+        vec![],
+        true,
+    );
+
+    let buffer_to_string = |st: &AppState| -> String {
+        let backend = TestBackend::new(80, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|frame| render_app(frame, st)).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    };
+
+    // Blame tab.
+    state.tab = Tab::Blame;
+    let blame_view = buffer_to_string(&state);
+    assert!(blame_view.contains("[REGRESSED]"));
+    assert!(blame_view.contains("6.18.1-cachyos"));
+    assert!(blame_view.contains("e explain"));
+
+    // History tab.
+    state.tab = Tab::History;
+    let history_view = buffer_to_string(&state);
+    assert!(history_view.contains("pipewire"));
+    assert!(history_view.contains("#71->#72"));
+
+    // Rollback tab + confirmation modal.
+    state.tab = Tab::Rollback;
+    state.confirm_modal = Some(ConfirmAction::Pin {
+        package_name: "pipewire".into(),
+    });
+    let rollback_view = buffer_to_string(&state);
+    assert!(rollback_view.contains("Confirm [y/N]"));
+    assert!(rollback_view.contains("pipewire"));
+
+    // Ensure no Nerd Font / emoji / exotic Unicode (only ASCII + standard box-drawing).
+    for view in [&blame_view, &history_view, &rollback_view] {
+        for ch in view.chars() {
+            let allowed_box = matches!(ch, '┌' | '┐' | '└' | '┘' | '─' | '│');
+            assert!(
+                ch.is_ascii() || allowed_box,
+                "unexpected non-TTY-safe character U+{:04X} ({ch}) in TUI output",
+                ch as u32
+            );
+        }
+    }
+}
