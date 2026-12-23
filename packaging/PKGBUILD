@@ -15,10 +15,13 @@ optdepends=(
   'ollama: Optional local OpenAI-compatible LLM explanation (--explain)'
 )
 provides=('nadi')
+# Disable makepkg GCC LTO so bundled libsqlite3-sys is not emitted as GCC GIMPLE
+# bytecode that rust-lld cannot link. Cargo's own LLVM LTO remains enabled.
+options=('!lto')
 install=nadi.install
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 # Replace 'SKIP' with the real checksum by running `updpkgsums` after tagging v0.1.0.
-sha256sums=('SKIP')
+sha256sums=('971d3d6a42261203f2fe50b03b2c8face1a25f1d23d4421d36fd7affce1c0a69')
 
 prepare() {
   cd "$pkgname-$pkgver"
