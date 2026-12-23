@@ -475,3 +475,373 @@ fn tui_renders_all_tabs_and_modal_cleanly_at_80x24_ascii_only() {
         }
     }
 }
+
+#[test]
+fn newly_installed_package_rollback_produces_applyable_remove_command() {
+    use nadi::db::{NewPackageDelta, SyncLogTransaction, TransactionStatus};
+    use nadi::recovery::apply_commands;
+
+    let dir = TempDir::new().unwrap();
+    let db = LedgerDb::open_read_write(dir.path().join("installed.db")).unwrap();
+    let tx_id = db
+        .insert_sync_log_transaction(&SyncLogTransaction {
+            status: TransactionStatus::Completed,
+            pacman_cmd: Some("pacman -S htop".into()),
+            started_at: "2026-12-20T10:00:00Z".into(),
+            completed_at: Some("2026-12-20T10:00:01Z".into()),
+            log_path: "/var/log/pacman.log".into(),
+            log_offset_start: 0,
+            log_offset_end: Some(1),
+            snapshot_backend: None,
+            pre_snapshot_id: None,
+            post_snapshot_id: None,
+            deltas: vec![NewPackageDelta {
+                package_name: "htop".into(),
+                action: PackageAction::Installed,
+                old_version: None,
+                new_version: Some("3.4.0-1".into()),
+                arch: Some("x86_64".into()),
+                cached_old_path: None,
+                cached_new_path: None,
+                bump_class: BumpClass::None,
+            }],
+        })
+        .unwrap()
+        .unwrap();
+    let txw = db.get_transaction_with_deltas(tx_id).unwrap().unwrap();
+    let mgr = MockRecoveryPkgMgr {
+        conf: PacmanConfig::default(),
+        local_pkgs: vec![],
+        archives: vec![],
+    };
+    let plan = plan_package_rollback(&txw.deltas[0], &txw, &mgr, None).unwrap();
+    assert_eq!(plan.status, SafetyStatus::Safe);
+    assert!(plan.pacman_command.is_none());
+    assert_eq!(
+        plan.remove_command.as_deref(),
+        Some(
+            ["sudo", "pacman", "-Rns", "htop"]
+                .map(String::from)
+                .as_slice()
+        )
+    );
+    let commands = apply_commands(&plan);
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0], plan.remove_command.as_deref().unwrap());
+}
+
+#[test]
+fn mixed_transaction_rollback_sequences_remove_before_atomic_upgrade() {
+    use nadi::db::{NewPackageDelta, SyncLogTransaction, TransactionStatus};
+    use nadi::recovery::{apply_commands, plan_transaction_rollback};
+
+    let dir = TempDir::new().unwrap();
+    let db = LedgerDb::open_read_write(dir.path().join("mixed.db")).unwrap();
+    let tx_id = db
+        .insert_sync_log_transaction(&SyncLogTransaction {
+            status: TransactionStatus::Completed,
+            pacman_cmd: Some("pacman -Syu".into()),
+            started_at: "2026-12-20T10:00:00Z".into(),
+            completed_at: Some("2026-12-20T10:00:01Z".into()),
+            log_path: "/var/log/pacman.log".into(),
+            log_offset_start: 0,
+            log_offset_end: Some(1),
+            snapshot_backend: None,
+            pre_snapshot_id: None,
+            post_snapshot_id: None,
+            deltas: vec![
+                NewPackageDelta {
+                    package_name: "foo".into(),
+                    action: PackageAction::Upgraded,
+                    old_version: Some("1.0-1".into()),
+                    new_version: Some("2.0-1".into()),
+                    arch: Some("x86_64".into()),
+                    cached_old_path: None,
+                    cached_new_path: None,
+                    bump_class: BumpClass::Major,
+                },
+                NewPackageDelta {
+                    package_name: "bar".into(),
+                    action: PackageAction::Installed,
+                    old_version: None,
+                    new_version: Some("1.0-1".into()),
+                    arch: Some("x86_64".into()),
+                    cached_old_path: None,
+                    cached_new_path: None,
+                    bump_class: BumpClass::None,
+                },
+            ],
+        })
+        .unwrap()
+        .unwrap();
+    let txw = db.get_transaction_with_deltas(tx_id).unwrap().unwrap();
+    let mgr = MockRecoveryPkgMgr {
+        conf: PacmanConfig::default(),
+        local_pkgs: vec![],
+        archives: vec![CachedArchive {
+            package_name: "foo".into(),
+            version: "1.0-1".into(),
+            arch: "x86_64".into(),
+            path: PathBuf::from("/var/cache/pacman/pkg/foo-1.0-1-x86_64.pkg.tar.zst"),
+            has_sig: true,
+        }],
+    };
+
+    let plan = plan_transaction_rollback(&txw, &mgr, None).unwrap();
+    assert_eq!(plan.status, SafetyStatus::Safe);
+    let commands = apply_commands(&plan);
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0][0..4], ["sudo", "pacman", "-Rns", "bar"]);
+    assert!(commands[1].contains(&"/var/cache/pacman/pkg/foo-1.0-1-x86_64.pkg.tar.zst".to_string()));
+}
+
+struct FailingRecoveryPkgMgr {
+    fail_conf: bool,
+    fail_cache: bool,
+    fail_local: bool,
+}
+
+impl PackageManager for FailingRecoveryPkgMgr {
+    fn parse_pacman_conf(&self) -> Result<PacmanConfig> {
+        if self.fail_conf {
+            Err(nadi::error::NadiError::Config(
+                "pacman.conf unreadable".into(),
+            ))
+        } else {
+            Ok(PacmanConfig::default())
+        }
+    }
+    fn query_owner(&self, _path: &Path) -> Result<Option<String>> {
+        Ok(None)
+    }
+    fn unit_fragment_path(&self, _unit: &str, _is_user: bool) -> Result<Option<PathBuf>> {
+        Ok(None)
+    }
+    fn local_packages(&self) -> Result<Vec<LocalPackageMeta>> {
+        if self.fail_local {
+            Err(nadi::error::NadiError::Config(
+                "local package db unreadable".into(),
+            ))
+        } else {
+            Ok(Vec::new())
+        }
+    }
+    fn reverse_deps(&self, _pkg: &str, _depth: usize) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+    fn vercmp(&self, a: &str, b: &str) -> Result<Ordering> {
+        Ok(vercmp_fallback(a, b))
+    }
+    fn scan_cache(&self, _cache_dirs: &[PathBuf]) -> Result<Vec<CachedArchive>> {
+        if self.fail_cache {
+            Err(nadi::error::NadiError::Config(
+                "package cache unreadable".into(),
+            ))
+        } else {
+            Ok(Vec::new())
+        }
+    }
+}
+
+#[test]
+fn rollback_plan_propagates_metadata_and_cache_errors_instead_of_marking_safe() {
+    use nadi::db::{NewPackageDelta, SyncLogTransaction, TransactionStatus};
+
+    let dir = TempDir::new().unwrap();
+    let db = LedgerDb::open_read_write(dir.path().join("errors.db")).unwrap();
+    let tx_id = db
+        .insert_sync_log_transaction(&SyncLogTransaction {
+            status: TransactionStatus::Completed,
+            pacman_cmd: Some("pacman -Syu".into()),
+            started_at: "2026-12-20T10:00:00Z".into(),
+            completed_at: Some("2026-12-20T10:00:01Z".into()),
+            log_path: "/var/log/pacman.log".into(),
+            log_offset_start: 0,
+            log_offset_end: Some(1),
+            snapshot_backend: None,
+            pre_snapshot_id: None,
+            post_snapshot_id: None,
+            deltas: vec![NewPackageDelta {
+                package_name: "mesa".into(),
+                action: PackageAction::Upgraded,
+                old_version: Some("25.1-1".into()),
+                new_version: Some("25.2-1".into()),
+                arch: Some("x86_64".into()),
+                cached_old_path: None,
+                cached_new_path: None,
+                bump_class: BumpClass::Minor,
+            }],
+        })
+        .unwrap()
+        .unwrap();
+    let txw = db.get_transaction_with_deltas(tx_id).unwrap().unwrap();
+
+    for mgr in [
+        FailingRecoveryPkgMgr {
+            fail_conf: true,
+            fail_cache: false,
+            fail_local: false,
+        },
+        FailingRecoveryPkgMgr {
+            fail_conf: false,
+            fail_cache: true,
+            fail_local: false,
+        },
+        FailingRecoveryPkgMgr {
+            fail_conf: false,
+            fail_cache: false,
+            fail_local: true,
+        },
+    ] {
+        let err = plan_package_rollback(&txw.deltas[0], &txw, &mgr, None).unwrap_err();
+        assert!(
+            err.to_string().contains("unreadable"),
+            "unexpected error: {err}"
+        );
+    }
+}
+
+#[test]
+fn sys_metadata_readers_fail_closed_on_non_directory_paths() {
+    let dir = TempDir::new().unwrap();
+    let file_path = dir.path().join("not-a-dir");
+    fs::write(&file_path, b"x").unwrap();
+    assert!(nadi::sys::read_local_db(&file_path).is_err());
+    let mgr = RealPackageManager::default();
+    assert!(mgr.scan_cache(std::slice::from_ref(&file_path)).is_err());
+    // A genuinely absent cache dir still contributes zero archives.
+    let missing = dir.path().join("missing-cache");
+    assert!(mgr
+        .scan_cache(std::slice::from_ref(&missing))
+        .unwrap()
+        .is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn apply_pacman_conf_edit_preserves_mode_rotates_backups_and_avoids_predictable_temp() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let dir = TempDir::new().unwrap();
+    let fixture = "[options]\nIgnorePkg = old\n\n[core]\nInclude = /etc/pacman.d/mirrorlist\n";
+    let conf_path = dir.path().join("pacman.conf");
+    fs::write(&conf_path, fixture).unwrap();
+    fs::set_permissions(&conf_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let victim = dir.path().join("victim");
+    fs::write(&victim, "victim\n").unwrap();
+    let predictable_tmp = dir
+        .path()
+        .join(format!(".pacman.conf.nadi.tmp.{}", std::process::id()));
+    symlink(&victim, &predictable_tmp).unwrap();
+
+    let edit1 = plan_ignore_pkg_edit(fixture, &["newpkg".into()], &[]).unwrap();
+    let bak1 = apply_pacman_conf_edit(&conf_path, &edit1).unwrap();
+    assert_eq!(bak1.file_name().unwrap(), "pacman.conf.nadi.bak");
+    assert_eq!(fs::read_to_string(&bak1).unwrap(), fixture);
+    assert_eq!(
+        fs::read_to_string(&conf_path).unwrap(),
+        edit1.updated_content
+    );
+    assert_eq!(
+        fs::metadata(&conf_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(&bak1).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "victim\n");
+
+    // A second edit must not overwrite the first backup.
+    let edit2 = plan_ignore_pkg_edit(&edit1.updated_content, &["another".into()], &[]).unwrap();
+    let bak2 = apply_pacman_conf_edit(&conf_path, &edit2).unwrap();
+    assert_ne!(bak2, bak1);
+    assert_eq!(fs::read_to_string(&bak1).unwrap(), fixture);
+    assert_eq!(fs::read_to_string(&bak2).unwrap(), edit1.updated_content);
+    assert_eq!(
+        fs::read_to_string(&conf_path).unwrap(),
+        edit2.updated_content
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn apply_pacman_conf_edit_does_not_follow_backup_or_target_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new().unwrap();
+    let fixture = "[options]\nIgnorePkg = old\n";
+    let edit = plan_ignore_pkg_edit(fixture, &["newpkg".into()], &[]).unwrap();
+
+    // Preexisting backup symlink must not be followed or overwritten.
+    let victim = dir.path().join("victim");
+    fs::write(&victim, "keep\n").unwrap();
+    let conf_path = dir.path().join("pacman.conf");
+    fs::write(&conf_path, fixture).unwrap();
+    let base_backup = dir.path().join("pacman.conf.nadi.bak");
+    symlink(&victim, &base_backup).unwrap();
+
+    let bak = apply_pacman_conf_edit(&conf_path, &edit).unwrap();
+    assert_ne!(bak, base_backup);
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "keep\n");
+    assert_eq!(fs::read_to_string(&bak).unwrap(), fixture);
+
+    // A symlinked target config itself must be rejected without touching its target.
+    let dir2 = TempDir::new().unwrap();
+    let target = dir2.path().join("real.conf");
+    fs::write(&target, fixture).unwrap();
+    let linked_conf = dir2.path().join("pacman.conf");
+    symlink(&target, &linked_conf).unwrap();
+    assert!(apply_pacman_conf_edit(&linked_conf, &edit).is_err());
+    assert_eq!(fs::read_to_string(&target).unwrap(), fixture);
+}
+
+#[test]
+fn tui_renders_non_ascii_boot_id_and_fingerprint_without_panicking() {
+    use nadi::db::{BootErrorRecord, NoiseScope};
+
+    let dir = TempDir::new().unwrap();
+    let (db, _tx_id) = seed_pipewire_tx(&dir);
+    let txs = db.list_transactions_with_deltas(10).unwrap();
+    let blame = BlameReport {
+        boot_id: "abcdefghij🚀very-long-boot-id".into(),
+        kernel_version: "6.18.1-cachyos".into(),
+        health_status: HealthStatus::Regressed,
+        baseline_source: BaselineSource::DbHistory,
+        failed_units: vec![],
+        new_errors: vec![BootErrorRecord {
+            id: 1,
+            boot_snapshot_id: 1,
+            fingerprint: "abcdefg🚀very-long-fingerprint".into(),
+            occurrences: 1,
+            priority: 3,
+            is_new: true,
+            raw_excerpt: "sample failure".into(),
+            scope: NoiseScope::Syslog,
+            unit_name: None,
+            exe_path: None,
+            syslog_identifier: Some("kernel".into()),
+            normalized_message: "sample failure".into(),
+        }],
+        suspects: vec![],
+        persisted: false,
+        window_tx_count: 1,
+    };
+
+    let mut state = AppState::new(
+        dir.path().join("ledger.db"),
+        PathBuf::from("/etc/pacman.conf"),
+        txs,
+        blame,
+        vec![],
+        true,
+    );
+    state.tab = Tab::Blame;
+
+    let backend = TestBackend::new(80, 24);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal
+        .draw(|frame| render_app(frame, &state))
+        .expect("non-ASCII identifiers must render safely");
+}

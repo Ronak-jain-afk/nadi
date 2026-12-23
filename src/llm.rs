@@ -177,7 +177,7 @@ pub fn build_prompt(report: &BlameReport, rollback_badge: Option<&str>) -> Expla
     }
     if estimate_tokens(&user) > max_user_budget {
         let max_bytes = (max_user_budget as f32 * 3.5).floor() as usize;
-        user = truncate_chars(&user, max_bytes);
+        user = truncate_bytes(&user, max_bytes);
     }
 
     ExplainerPrompt {
@@ -377,4 +377,15 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     } else {
         s.chars().take(max_chars).collect()
     }
+}
+
+fn truncate_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
 }

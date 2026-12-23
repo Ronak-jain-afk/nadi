@@ -26,11 +26,7 @@ fn render_banner(frame: &mut Frame, area: Rect, state: &AppState) {
         HealthStatus::Degraded => Color::Yellow,
         HealthStatus::Regressed => Color::Red,
     };
-    let short_boot = if state.blame.boot_id.len() > 12 {
-        &state.blame.boot_id[..12]
-    } else {
-        &state.blame.boot_id
-    };
+    let short_boot = truncate_chars(&state.blame.boot_id, 12);
     let text = format!(
         "Health: {} | boot={} | kernel={} | baseline={} | failed_units={} | new_errors={}",
         state.health_tag(),
@@ -157,11 +153,7 @@ fn render_errors(frame: &mut Frame, area: Rect, state: &AppState) {
             } else {
                 " "
             };
-            let fp_short = if err.fingerprint.len() > 8 {
-                &err.fingerprint[..8]
-            } else {
-                &err.fingerprint
-            };
+            let fp_short = truncate_chars(&err.fingerprint, 8);
             let src = err
                 .unit_name
                 .as_deref()
@@ -191,4 +183,11 @@ fn render_errors(frame: &mut Frame, area: Rect, state: &AppState) {
         )
         .wrap(Wrap { trim: true });
     frame.render_widget(para, area);
+}
+
+fn truncate_chars(value: &str, max_chars: usize) -> &str {
+    match value.char_indices().nth(max_chars) {
+        Some((idx, _)) => &value[..idx],
+        None => value,
+    }
 }

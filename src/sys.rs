@@ -251,10 +251,13 @@ impl PackageManager for RealPackageManager {
     fn scan_cache(&self, cache_dirs: &[PathBuf]) -> Result<Vec<CachedArchive>> {
         let mut archives = Vec::new();
         for dir in cache_dirs {
-            let Ok(read_dir) = fs::read_dir(dir) else {
-                continue;
+            let read_dir = match fs::read_dir(dir) {
+                Ok(rd) => rd,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(NadiError::from_io(dir, err)),
             };
-            for item in read_dir.flatten() {
+            for item in read_dir {
+                let item = item.map_err(|e| NadiError::from_io(dir, e))?;
                 let path = item.path();
                 let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
                     continue;
@@ -387,14 +390,14 @@ pub fn read_local_db(local_db_path: &Path) -> Result<Vec<LocalPackageMeta>> {
     };
 
     let mut packages = Vec::new();
-    for entry in read_dir.flatten() {
+    for entry in read_dir {
+        let entry = entry.map_err(|e| NadiError::from_io(local_db_path, e))?;
         let desc_path = entry.path().join("desc");
         if !desc_path.is_file() {
             continue;
         }
-        let Ok(content) = fs::read_to_string(&desc_path) else {
-            continue;
-        };
+        let content =
+            fs::read_to_string(&desc_path).map_err(|e| NadiError::from_io(&desc_path, e))?;
         if let Some(meta) = parse_local_desc(&content) {
             packages.push(meta);
         }

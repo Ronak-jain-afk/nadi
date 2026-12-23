@@ -235,12 +235,15 @@ fn record_post_recovers_from_log_rotation() {
     let tx_id = record_pre(&db, &log_path, Cursor::new("mesa\n")).unwrap();
 
     // Rotate/truncate log with a shorter post-rotation transaction block.
+    let ts = Timestamp::now().to_string();
     fs::write(
         &log_path,
-        "[2026-12-23T12:00:00+0530] [PACMAN] Running 'pacman -S mesa'\n\
-         [2026-12-23T12:00:01+0530] [ALPM] transaction started\n\
-         [2026-12-23T12:00:02+0530] [ALPM] upgraded mesa (1:25.1.0-1 -> 1:25.1.1-1)\n\
-         [2026-12-23T12:00:03+0530] [ALPM] transaction completed\n",
+        format!(
+            "[{ts}] [PACMAN] Running 'pacman -S mesa'\n\
+             [{ts}] [ALPM] transaction started\n\
+             [{ts}] [ALPM] upgraded mesa (1:25.1.0-1 -> 1:25.1.1-1)\n\
+             [{ts}] [ALPM] transaction completed\n"
+        ),
     )
     .unwrap();
 
@@ -372,4 +375,178 @@ fn prune_aborts_stale_pending_and_respects_protected_transactions() {
         TransactionStatus::Pending
     );
     assert!(db.get_transaction_with_deltas(100).unwrap().is_some());
+}
+
+#[test]
+fn record_post_rotation_does_not_attach_unrelated_transaction() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("ledger.db");
+    let log_path = dir.path().join("pacman.log");
+
+    let padding = "[2026-12-01T00:00:00+0530] [ALPM] running 'old.hook'...\n".repeat(40);
+    fs::write(&log_path, padding).unwrap();
+
+    let db = LedgerDb::open_read_write(&db_path).unwrap();
+    let tx_id = record_pre(&db, &log_path, Cursor::new("mesa\n")).unwrap();
+
+    let ts = Timestamp::now().to_string();
+    fs::write(
+        &log_path,
+        format!(
+            "[{ts}] [PACMAN] Running 'pacman -S firefox'\n\
+             [{ts}] [ALPM] transaction started\n\
+             [{ts}] [ALPM] upgraded firefox (145.0.1-1 -> 145.0.2-1)\n\
+             [{ts}] [ALPM] transaction completed\n"
+        ),
+    )
+    .unwrap();
+
+    let outcome = record_post(&db, &log_path, &[]).unwrap();
+    assert_eq!(outcome.transaction_id, tx_id);
+    assert!(outcome.log_rotated_fallback);
+    assert_eq!(outcome.status, TransactionStatus::Aborted);
+    assert_eq!(outcome.delta_count, 0);
+
+    let saved = db.get_transaction_with_deltas(tx_id).unwrap().unwrap();
+    assert_eq!(saved.transaction.status, TransactionStatus::Aborted);
+    assert!(saved.deltas.is_empty());
+}
+
+#[test]
+fn record_post_rotation_handles_partial_transaction_remainder() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("ledger.db");
+    let log_path = dir.path().join("pacman.log");
+
+    let padding = "[2026-12-01T00:00:00+0530] [ALPM] running 'old.hook'...\n".repeat(40);
+    fs::write(&log_path, padding).unwrap();
+
+    let db = LedgerDb::open_read_write(&db_path).unwrap();
+    let tx_id = record_pre(&db, &log_path, Cursor::new("mesa\n")).unwrap();
+
+    // Rotation happened after `transaction started`, so the new log only has
+    // the transaction tail.
+    let ts = Timestamp::now().to_string();
+    fs::write(
+        &log_path,
+        format!(
+            "[{ts}] [ALPM] upgraded mesa (1:25.1.0-1 -> 1:25.1.1-1)\n\
+             [{ts}] [ALPM] transaction completed\n"
+        ),
+    )
+    .unwrap();
+
+    let outcome = record_post(&db, &log_path, &[]).unwrap();
+    assert_eq!(outcome.transaction_id, tx_id);
+    assert!(outcome.log_rotated_fallback);
+    assert_eq!(outcome.status, TransactionStatus::Completed);
+    assert_eq!(outcome.delta_count, 1);
+
+    let saved = db.get_transaction_with_deltas(tx_id).unwrap().unwrap();
+    assert_eq!(saved.transaction.status, TransactionStatus::Completed);
+    assert_eq!(saved.deltas.len(), 1);
+    assert_eq!(saved.deltas[0].package_name, "mesa");
+}
+
+#[test]
+fn record_post_captures_post_snapshot_logged_before_transaction_completed() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("ledger.db");
+    let log_path = dir.path().join("pacman.log");
+
+    fs::write(
+        &log_path,
+        "[2026-12-20T10:00:00+0530] [PACMAN] Running 'pacman -Syu'\n",
+    )
+    .unwrap();
+
+    let db = LedgerDb::open_read_write(&db_path).unwrap();
+    let tx_id = record_pre(&db, &log_path, Cursor::new("pipewire\n")).unwrap();
+
+    let mut f = OpenOptions::new().append(true).open(&log_path).unwrap();
+    write!(
+        f,
+        "[2026-12-20T10:00:01+0530] [ALPM] running '05-snap-pac-pre.hook'...\n\
+         [2026-12-20T10:00:02+0530] [ALPM-SCRIPTLET] ==> root: 80\n\
+         [2026-12-20T10:00:03+0530] [ALPM] transaction started\n\
+         [2026-12-20T10:00:04+0530] [ALPM] upgraded pipewire (1:1.6.11-1 -> 1:1.6.12-1)\n\
+         [2026-12-20T10:00:05+0530] [ALPM] running 'zz-snap-pac-post.hook'...\n\
+         [2026-12-20T10:00:06+0530] [ALPM-SCRIPTLET] ==> root: 81\n\
+         [2026-12-20T10:00:07+0530] [ALPM] transaction completed\n"
+    )
+    .unwrap();
+    drop(f);
+
+    let outcome = record_post(&db, &log_path, &[]).unwrap();
+    assert_eq!(outcome.status, TransactionStatus::Completed);
+    assert_eq!(outcome.delta_count, 1);
+
+    let saved = db.get_transaction_with_deltas(tx_id).unwrap().unwrap();
+    assert_eq!(saved.transaction.pre_snapshot_id.as_deref(), Some("80"));
+    assert_eq!(saved.transaction.post_snapshot_id.as_deref(), Some("81"));
+    assert_eq!(
+        saved.transaction.snapshot_backend,
+        Some(SnapshotBackend::Snapper)
+    );
+}
+
+#[test]
+fn sync_log_offsets_are_raw_bytes_with_invalid_utf8() {
+    let dir = TempDir::new().unwrap();
+    let db = LedgerDb::open_read_write(dir.path().join("ledger.db")).unwrap();
+    let log_path = dir.path().join("pacman.log");
+
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"[2026-12-20T09:59:58+0530] [ALPM] running 'old.hook'...\n");
+    bytes.extend_from_slice(b"[2026-12-20T09:59:59+0530] [ALPM] malformed \xff\xfe bytes\n");
+    bytes.extend_from_slice(b"[2026-12-20T10:00:00+0530] [PACMAN] Running 'pacman -S mesa'\n");
+    let tx_start = bytes.len() as i64;
+    bytes.extend_from_slice(b"[2026-12-20T10:00:01+0530] [ALPM] transaction started\n");
+    bytes.extend_from_slice(
+        b"[2026-12-20T10:00:02+0530] [ALPM] upgraded mesa (1:25.1.0-1 -> 1:25.1.1-1)\n",
+    );
+    bytes.extend_from_slice(b"[2026-12-20T10:00:03+0530] [ALPM] transaction completed\n");
+    let tx_end = bytes.len() as i64;
+    fs::write(&log_path, &bytes).unwrap();
+
+    let report = sync_log(&db, &log_path, &[]).unwrap();
+    assert_eq!(report.parsed, 1);
+    assert_eq!(report.inserted, 1);
+    assert_eq!(report.skipped_duplicates, 0);
+
+    let txs = db.list_transactions_with_deltas(10).unwrap();
+    assert_eq!(txs.len(), 1);
+    assert_eq!(txs[0].transaction.log_offset_start, tx_start);
+    assert_eq!(txs[0].transaction.log_offset_end, Some(tx_end));
+    assert_eq!(txs[0].deltas.len(), 1);
+    assert_eq!(txs[0].deltas[0].package_name, "mesa");
+    let raw_slice = &bytes[tx_start as usize..tx_end as usize];
+    assert!(String::from_utf8_lossy(raw_slice).ends_with("transaction completed\n"));
+}
+
+#[test]
+fn record_post_streams_slice_after_raw_byte_offset_with_invalid_utf8() {
+    let dir = TempDir::new().unwrap();
+    let db = LedgerDb::open_read_write(dir.path().join("ledger.db")).unwrap();
+    let log_path = dir.path().join("pacman.log");
+
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"[2026-12-20T09:59:59+0530] [ALPM] malformed \xff\xfe bytes\n");
+    fs::write(&log_path, &bytes).unwrap();
+
+    let tx_id = record_pre(&db, &log_path, Cursor::new("mesa\n")).unwrap();
+
+    bytes.extend_from_slice(b"[2026-12-20T10:00:01+0530] [ALPM] transaction started\n");
+    bytes.extend_from_slice(
+        b"[2026-12-20T10:00:02+0530] [ALPM] upgraded mesa (1:25.1.0-1 -> 1:25.1.1-1)\n",
+    );
+    bytes.extend_from_slice(b"[2026-12-20T10:00:03+0530] [ALPM] transaction completed\n");
+    fs::write(&log_path, &bytes).unwrap();
+
+    let outcome = record_post(&db, &log_path, &[]).unwrap();
+    assert_eq!(outcome.transaction_id, tx_id);
+    assert_eq!(outcome.status, TransactionStatus::Completed);
+    assert_eq!(outcome.delta_count, 1);
+    let saved = db.get_transaction_with_deltas(tx_id).unwrap().unwrap();
+    assert_eq!(saved.deltas[0].package_name, "mesa");
 }

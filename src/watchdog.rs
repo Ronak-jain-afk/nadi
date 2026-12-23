@@ -5,8 +5,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::db::{
-    BaselineSource, HealthStatus, LedgerDb, NewBootError, NewBootSnapshot, NoiseObservation,
-    NoiseScope,
+    BaselineSource, BootErrorRecord, HealthStatus, LedgerDb, NewBootError, NewBootSnapshot,
+    NoiseObservation, NoiseScope,
 };
 use crate::error::Result;
 use crate::traits::{FailedUnit, JournalEntry, PackageManager, SystemProbe};
@@ -41,13 +41,36 @@ pub struct WatchdogReport {
     pub new_failed_unit_count: usize,
 }
 
-/// Run a full post-boot watchdog check and persist the snapshot and error fingerprints.
-pub fn run_check(
+/// Pure-ish boot evaluation shared by `watchdog check` and live `blame` fallback.
+///
+/// Performs only read queries against the ledger and system probes; persistence is
+/// left to [`run_check`]. Keeping one implementation guarantees live blame and the
+/// watchdog classify baselines, failed units, and correlated errors identically.
+#[derive(Debug, Clone)]
+pub struct BootEvaluation {
+    pub boot_id: String,
+    pub kernel_version: String,
+    pub prev_boot_id: Option<String>,
+    pub last_transaction_id: Option<i64>,
+    pub baseline_source: BaselineSource,
+    pub health_status: HealthStatus,
+    pub failed_system_units: Vec<FailedUnit>,
+    pub failed_user_units: Vec<FailedUnit>,
+    pub total_error_count: usize,
+    pub new_error_count: usize,
+    pub new_failed_unit_count: usize,
+    pub observations: Vec<NoiseObservation>,
+    pub boot_errors: Vec<NewBootError>,
+    pub new_errors: Vec<BootErrorRecord>,
+}
+
+/// Evaluate current boot health against the warm DB or cold-start journal baseline.
+pub fn evaluate_boot(
     db: &LedgerDb,
     probe: &dyn SystemProbe,
     pkg_mgr: &dyn PackageManager,
     now: Timestamp,
-) -> Result<WatchdogReport> {
+) -> Result<BootEvaluation> {
     let boot_id = probe.boot_id()?;
     let kernel_version = probe.kernel_version()?;
     let current_entries = probe.journal_errors("0", DEFAULT_MIN_PRIORITY)?;
@@ -57,45 +80,41 @@ pub fn run_check(
     merge_failed_units(&mut failed_user_units, journal_user_failures);
 
     let last_healthy = db.latest_healthy_boot_snapshot(&boot_id)?;
-    let prev_boot_id = db
+    let latest_other_boot = db
         .latest_boot_snapshot()?
         .filter(|b| b.boot_id != boot_id)
-        .map(|b| b.boot_id)
-        .or_else(|| {
-            probe
-                .journal_errors("-1", DEFAULT_MIN_PRIORITY)
-                .ok()
-                .and_then(|v| v.first().map(|e| e.boot_id.clone()))
-        });
-
+        .map(|b| b.boot_id);
+    let prior_clean_boots = db.count_prior_baseline_boots(&boot_id)?;
+    let need_prev1 = latest_other_boot.is_none() || prior_clean_boots < 2;
+    let prev1 = if need_prev1 {
+        probe.journal_errors("-1", DEFAULT_MIN_PRIORITY)?
+    } else {
+        Vec::new()
+    };
+    let prev2 = if prior_clean_boots < 2 {
+        probe.journal_errors("-2", DEFAULT_MIN_PRIORITY)?
+    } else {
+        Vec::new()
+    };
+    let prev_boot_id = latest_other_boot.or_else(|| prev1.first().map(|e| e.boot_id.clone()));
     let last_transaction_id = db.latest_completed_transaction_id()?;
 
-    // Determine baseline source and known noise set.
-    let prior_clean_boots = db.count_prior_baseline_boots(&boot_id)?;
     let mut known_noise = db.known_noise_fingerprints()?;
     let baseline_source = if prior_clean_boots >= 2 {
         BaselineSource::DbHistory
+    } else if !prev1.is_empty() && !prev2.is_empty() {
+        known_noise.extend(build_cold_start_noise(&prev1, &prev2));
+        BaselineSource::JournalPrevBoots
     } else {
-        let prev1 = probe
-            .journal_errors("-1", DEFAULT_MIN_PRIORITY)
-            .unwrap_or_default();
-        let prev2 = probe
-            .journal_errors("-2", DEFAULT_MIN_PRIORITY)
-            .unwrap_or_default();
-        if !prev1.is_empty() && !prev2.is_empty() {
-            let cold = build_cold_start_noise(&prev1, &prev2);
-            known_noise.extend(cold);
-            BaselineSource::JournalPrevBoots
-        } else {
-            BaselineSource::None
-        }
+        BaselineSource::None
     };
 
     // Aggregate current boot journal entries by normalized fingerprint.
     let aggregated = aggregate_entries(&current_entries);
-    let mut new_entries_info = Vec::new();
+    let mut new_entries_info: Vec<&AggregatedEntry> = Vec::new();
     let mut observations = Vec::with_capacity(aggregated.len());
     let mut boot_errors = Vec::with_capacity(aggregated.len());
+    let mut new_errors = Vec::new();
     let mut new_error_count = 0usize;
     let mut has_new_crit = false;
 
@@ -107,6 +126,20 @@ pub fn run_check(
                 has_new_crit = true;
             }
             new_entries_info.push(agg);
+            new_errors.push(BootErrorRecord {
+                id: 0,
+                boot_snapshot_id: 0,
+                fingerprint: agg.fp.fingerprint.clone(),
+                occurrences: agg.occurrences,
+                priority: agg.fp.priority,
+                is_new: true,
+                raw_excerpt: agg.fp.sample_message.clone(),
+                scope: agg.fp.scope,
+                unit_name: agg.fp.unit_name.clone(),
+                exe_path: agg.fp.exe_path.clone(),
+                syslog_identifier: agg.fp.syslog_identifier.clone(),
+                normalized_message: agg.fp.normalized_message.clone(),
+            });
         }
 
         observations.push(NoiseObservation {
@@ -171,33 +204,60 @@ pub fn run_check(
         failed_system_units.len() + failed_user_units.len(),
     );
 
-    let boot_snapshot_id = db.upsert_boot_snapshot(&NewBootSnapshot {
-        boot_id: boot_id.clone(),
+    Ok(BootEvaluation {
+        boot_id,
+        kernel_version,
         prev_boot_id,
-        recorded_at: now.to_string(),
-        kernel_version: kernel_version.clone(),
         last_transaction_id,
-        failed_system_units: failed_system_units.clone(),
-        failed_user_units: failed_user_units.clone(),
-        total_error_count: current_entries.len() as i64,
-        new_error_count: new_error_count as i64,
-        health_status,
         baseline_source,
+        health_status,
+        failed_system_units,
+        failed_user_units,
+        total_error_count: current_entries.len(),
+        new_error_count,
+        new_failed_unit_count,
+        observations,
+        boot_errors,
+        new_errors,
+    })
+}
+
+/// Run a full post-boot watchdog check and persist the snapshot and error fingerprints.
+pub fn run_check(
+    db: &LedgerDb,
+    probe: &dyn SystemProbe,
+    pkg_mgr: &dyn PackageManager,
+    now: Timestamp,
+) -> Result<WatchdogReport> {
+    let eval = evaluate_boot(db, probe, pkg_mgr, now)?;
+
+    let boot_snapshot_id = db.upsert_boot_snapshot(&NewBootSnapshot {
+        boot_id: eval.boot_id.clone(),
+        prev_boot_id: eval.prev_boot_id.clone(),
+        recorded_at: now.to_string(),
+        kernel_version: eval.kernel_version.clone(),
+        last_transaction_id: eval.last_transaction_id,
+        failed_system_units: eval.failed_system_units.clone(),
+        failed_user_units: eval.failed_user_units.clone(),
+        total_error_count: eval.total_error_count as i64,
+        new_error_count: eval.new_error_count as i64,
+        health_status: eval.health_status,
+        baseline_source: eval.baseline_source,
     })?;
 
-    db.upsert_noise_and_boot_errors(boot_snapshot_id, &observations, &boot_errors)?;
+    db.upsert_noise_and_boot_errors(boot_snapshot_id, &eval.observations, &eval.boot_errors)?;
 
     Ok(WatchdogReport {
         boot_snapshot_id,
-        boot_id,
-        kernel_version,
-        health_status,
-        baseline_source,
-        total_error_count: current_entries.len(),
-        new_error_count,
-        failed_system_unit_count: failed_system_units.len(),
-        failed_user_unit_count: failed_user_units.len(),
-        new_failed_unit_count,
+        boot_id: eval.boot_id,
+        kernel_version: eval.kernel_version,
+        health_status: eval.health_status,
+        baseline_source: eval.baseline_source,
+        total_error_count: eval.total_error_count,
+        new_error_count: eval.new_error_count,
+        failed_system_unit_count: eval.failed_system_units.len(),
+        failed_user_unit_count: eval.failed_user_units.len(),
+        new_failed_unit_count: eval.new_failed_unit_count,
     })
 }
 
@@ -303,12 +363,14 @@ pub fn extract_user_unit_failures_from_journal(entries: &[JournalEntry]) -> Vec<
             continue;
         };
         let msg_lower = entry.message.to_ascii_lowercase();
-        let looks_failed = msg_lower.contains("failed with result")
+        let failure_text = msg_lower.contains("failed with result")
             || msg_lower.contains("failed to start")
-            || msg_lower.contains("main process exited")
+            || (msg_lower.contains("main process exited")
                 && msg_lower.contains("status=")
-                && !msg_lower.contains("status=0/")
-            || entry.priority <= 2;
+                && !msg_lower.contains("status=0/"));
+        // Priority is only a sanity gate on actual failure text; an err/crit log
+        // line alone must not fabricate a failed unit.
+        let looks_failed = failure_text && entry.priority <= DEFAULT_MIN_PRIORITY;
         if looks_failed && seen.insert(unit.clone()) {
             out.push(FailedUnit {
                 unit: unit.clone(),
