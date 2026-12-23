@@ -1,6 +1,6 @@
 [package]
 name = "nadi"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "TTY-first diagnostic and recovery tool for Arch-based rolling-release Linux"
 license-file = "LICENSE"
