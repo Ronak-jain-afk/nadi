@@ -19,7 +19,7 @@ use nadi::traits::{
     SnapshotProvider,
 };
 use nadi::tui::render_app;
-use nadi::tui::state::{AppState, ConfirmAction, Tab};
+use nadi::tui::state::{AppState, Tab};
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use tempfile::TempDir;
@@ -76,6 +76,27 @@ impl SnapshotProvider for MockSnapshotProvider {
             "snapper".into(),
             "-c".into(),
             "root".into(),
+            "undochange".into(),
+            format!("{id}..0"),
+        ]
+    }
+}
+
+struct FailingSnapshotProvider;
+
+impl SnapshotProvider for FailingSnapshotProvider {
+    fn backend_name(&self) -> SnapshotBackend {
+        SnapshotBackend::Snapper
+    }
+    fn list_snapshots(&self) -> Result<Vec<SnapshotInfo>> {
+        Err(nadi::error::NadiError::Config(
+            "snapper list failed: permission denied".into(),
+        ))
+    }
+    fn rollback_command(&self, id: &str) -> Vec<String> {
+        vec![
+            "sudo".into(),
+            "snapper".into(),
             "undochange".into(),
             format!("{id}..0"),
         ]
@@ -235,6 +256,13 @@ fn pipewire_co_downgrade_closure_is_safe_when_all_archives_cached() {
     assert_eq!(plan.targets.len(), 4);
     assert!(plan.missing_archives.is_empty());
     assert!(plan.unresolved_conflicts.is_empty());
+    assert!(
+        plan.warnings.iter().any(|w| {
+            w.starts_with("SONAME_CHECK_RECOMMENDED:") && w.contains("libpipewire-0.3.so")
+        }),
+        "warnings={:?}",
+        plan.warnings
+    );
 
     // Single atomic pacman -U command containing all 4 archives.
     let cmd = plan.pacman_command.expect("atomic command present");
@@ -454,14 +482,52 @@ fn tui_renders_all_tabs_and_modal_cleanly_at_80x24_ascii_only() {
     assert!(history_view.contains("pipewire"));
     assert!(history_view.contains("#71->#72"));
 
-    // Rollback tab + confirmation modal.
+    // Rollback tab always stays preview-only; no modal pretends to be a prompt.
     state.tab = Tab::Rollback;
-    state.confirm_modal = Some(ConfirmAction::Pin {
-        package_name: "pipewire".into(),
-    });
     let rollback_view = buffer_to_string(&state);
-    assert!(rollback_view.contains("Confirm [y/N]"));
-    assert!(rollback_view.contains("pipewire"));
+    assert!(rollback_view.contains("No mutating commands are executed automatically."));
+    assert!(!rollback_view.contains("Confirm [y/N]"));
+
+    // 'p' produces a dry-run IgnorePkg preview and directs apply to the CLI.
+    state.pacman_conf_path = fixture_dir().join("pacman/pacman.conf");
+    state.tab = Tab::History;
+    nadi::tui::handle_key(
+        &mut state,
+        crossterm::event::KeyCode::Char('p'),
+        &RealPackageManager::default(),
+    );
+    assert!(state.ignore_pkg_preview.is_some());
+    let pin_notice = state.status_message.as_deref().unwrap_or("");
+    assert!(
+        pin_notice.contains("Dry-run IgnorePkg")
+            && pin_notice.contains("no changes applied")
+            && pin_notice.contains("--apply"),
+        "notice={pin_notice}"
+    );
+    let pin_preview_view = buffer_to_string(&state);
+    assert!(pin_preview_view.contains("IgnorePkg diff"));
+    assert!(pin_preview_view.contains("pipewire"));
+
+    // 'y' must never claim or perform an apply.
+    nadi::tui::handle_key(
+        &mut state,
+        crossterm::event::KeyCode::Char('y'),
+        &RealPackageManager::default(),
+    );
+    let y_notice = state.status_message.as_deref().unwrap_or("");
+    assert!(
+        y_notice.contains("preview-only") && y_notice.contains("--apply"),
+        "notice={y_notice}"
+    );
+
+    // 'e' must not perform blocking HTTP in the event loop; it directs to CLI.
+    nadi::tui::handle_key(
+        &mut state,
+        crossterm::event::KeyCode::Char('e'),
+        &RealPackageManager::default(),
+    );
+    let notice = state.status_message.as_deref().unwrap_or("");
+    assert!(notice.contains("nadi blame --explain"), "notice={notice}");
 
     // Ensure no Nerd Font / emoji / exotic Unicode (only ASCII + standard box-drawing).
     for view in [&blame_view, &history_view, &rollback_view] {
@@ -844,4 +910,631 @@ fn tui_renders_non_ascii_boot_id_and_fingerprint_without_panicking() {
     terminal
         .draw(|frame| render_app(frame, &state))
         .expect("non-ASCII identifiers must render safely");
+}
+
+#[test]
+fn format_command_quotes_every_argument_and_escapes_metacharacters() {
+    use nadi::recovery::format_command;
+
+    let cmd = vec![
+        "sudo".to_string(),
+        "pacman".to_string(),
+        "-U".to_string(),
+        "/tmp/cache/$(touch pwned);`id`&\"x\" 'quoted file'.pkg.tar.zst".to_string(),
+        "line1\nline2".to_string(),
+        String::new(),
+    ];
+    let rendered = format_command(&cmd);
+    assert_eq!(
+        rendered,
+        "'sudo' 'pacman' '-U' '/tmp/cache/$(touch pwned);`id`&\"x\" '\\''quoted file'\\''.pkg.tar.zst' 'line1\nline2' ''"
+    );
+    // No unquoted shell metacharacter: every argument boundary is single-quoted.
+    assert!(rendered.starts_with("'sudo' 'pacman' '-U' "));
+    for arg in &cmd {
+        assert!(rendered.contains(&nadi::recovery::shell_quote(arg)));
+    }
+}
+
+struct ApproximateRecoveryPkgMgr<'a>(&'a MockRecoveryPkgMgr);
+
+impl PackageManager for ApproximateRecoveryPkgMgr<'_> {
+    fn parse_pacman_conf(&self) -> Result<PacmanConfig> {
+        self.0.parse_pacman_conf()
+    }
+    fn query_owner(&self, path: &Path) -> Result<Option<String>> {
+        self.0.query_owner(path)
+    }
+    fn unit_fragment_path(&self, unit: &str, is_user: bool) -> Result<Option<PathBuf>> {
+        self.0.unit_fragment_path(unit, is_user)
+    }
+    fn local_packages(&self) -> Result<Vec<LocalPackageMeta>> {
+        self.0.local_packages()
+    }
+    fn reverse_deps(&self, pkg: &str, depth: usize) -> Result<Vec<String>> {
+        self.0.reverse_deps(pkg, depth)
+    }
+    fn vercmp(&self, a: &str, b: &str) -> Result<Ordering> {
+        self.0.vercmp(a, b)
+    }
+    fn vercmp_with_source(&self, a: &str, b: &str) -> Result<nadi::traits::VersionOrdering> {
+        Ok(nadi::traits::VersionOrdering {
+            ordering: self.0.vercmp(a, b)?,
+            approximate: true,
+        })
+    }
+    fn scan_cache(&self, cache_dirs: &[PathBuf]) -> Result<Vec<CachedArchive>> {
+        self.0.scan_cache(cache_dirs)
+    }
+}
+
+#[test]
+fn approximate_vercmp_blocks_rollback_with_prominent_warning() {
+    let dir = TempDir::new().unwrap();
+    let (db, tx_id) = seed_pipewire_tx(&dir);
+    let txw = db.get_transaction_with_deltas(tx_id).unwrap().unwrap();
+    let pw_delta = txw
+        .deltas
+        .iter()
+        .find(|d| d.package_name == "pipewire")
+        .unwrap();
+
+    let local_pkgs = read_local_db(&fixture_dir().join("pacman/local_db")).unwrap();
+    let archives = RealPackageManager::default()
+        .scan_cache(&[fixture_dir().join("pacman/cache")])
+        .unwrap();
+    let inner = MockRecoveryPkgMgr {
+        conf: PacmanConfig::default(),
+        local_pkgs,
+        archives,
+    };
+    let mgr = ApproximateRecoveryPkgMgr(&inner);
+    let plan = plan_package_rollback(pw_delta, &txw, &mgr, None).unwrap();
+    assert_eq!(plan.status, SafetyStatus::UnsafeBlocked);
+    assert!(plan
+        .warnings
+        .iter()
+        .any(|w| w.starts_with("APPROXIMATE_VERCMP:")));
+}
+
+#[test]
+fn missing_snapshot_id_never_emits_placeholder_command() {
+    use nadi::db::{NewPackageDelta, SyncLogTransaction, TransactionStatus};
+
+    let dir = TempDir::new().unwrap();
+    let db = LedgerDb::open_read_write(dir.path().join("ledger.db")).unwrap();
+    let tx_id = db
+        .insert_sync_log_transaction(&SyncLogTransaction {
+            status: TransactionStatus::Completed,
+            pacman_cmd: Some("pacman -S htop".into()),
+            started_at: "2026-12-20T10:00:00Z".into(),
+            completed_at: Some("2026-12-20T10:00:01Z".into()),
+            log_path: "/var/log/pacman.log".into(),
+            log_offset_start: 0,
+            log_offset_end: Some(1),
+            snapshot_backend: None,
+            pre_snapshot_id: None,
+            post_snapshot_id: None,
+            deltas: vec![NewPackageDelta {
+                package_name: "htop".into(),
+                action: PackageAction::Installed,
+                old_version: None,
+                new_version: Some("3.4.0-1".into()),
+                arch: Some("x86_64".into()),
+                cached_old_path: None,
+                cached_new_path: None,
+                bump_class: BumpClass::None,
+            }],
+        })
+        .unwrap()
+        .unwrap();
+    let txw = db.get_transaction_with_deltas(tx_id).unwrap().unwrap();
+    let mgr = MockRecoveryPkgMgr {
+        conf: PacmanConfig::default(),
+        local_pkgs: vec![],
+        archives: vec![],
+    };
+    let snap = MockSnapshotProvider {
+        backend: SnapshotBackend::Snapper,
+        snaps: vec![],
+    };
+    let plan = plan_package_rollback(&txw.deltas[0], &txw, &mgr, Some(&snap)).unwrap();
+    let fb = plan.snapshot_fallback.expect("guidance fallback present");
+    assert_eq!(fb.snapshot_id, None);
+    assert!(fb.command.is_empty());
+    assert!(fb.note.contains("nadi snapshots"));
+}
+
+#[test]
+fn snapshot_selection_is_deterministic_without_provider_ordering() {
+    use nadi::db::{NewPackageDelta, SyncLogTransaction, TransactionStatus};
+
+    fn snapshot(id: &str, date: &str) -> SnapshotInfo {
+        SnapshotInfo {
+            id: id.into(),
+            snapshot_type: "single".into(),
+            pre_number: None,
+            date: date.into(),
+            description: String::new(),
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let db = LedgerDb::open_read_write(dir.path().join("ledger.db")).unwrap();
+    let tx_id = db
+        .insert_sync_log_transaction(&SyncLogTransaction {
+            status: TransactionStatus::Completed,
+            pacman_cmd: Some("pacman -S htop".into()),
+            started_at: "2026-12-20T10:00:00Z".into(),
+            completed_at: Some("2026-12-20T10:00:01Z".into()),
+            log_path: "/var/log/pacman.log".into(),
+            log_offset_start: 0,
+            log_offset_end: Some(1),
+            snapshot_backend: None,
+            pre_snapshot_id: None,
+            post_snapshot_id: None,
+            deltas: vec![NewPackageDelta {
+                package_name: "htop".into(),
+                action: PackageAction::Installed,
+                old_version: None,
+                new_version: Some("3.4.0-1".into()),
+                arch: Some("x86_64".into()),
+                cached_old_path: None,
+                cached_new_path: None,
+                bump_class: BumpClass::None,
+            }],
+        })
+        .unwrap()
+        .unwrap();
+    let txw = db.get_transaction_with_deltas(tx_id).unwrap().unwrap();
+    let mgr = MockRecoveryPkgMgr {
+        conf: PacmanConfig::default(),
+        local_pkgs: vec![],
+        archives: vec![],
+    };
+    let snap_unsorted = MockSnapshotProvider {
+        backend: SnapshotBackend::Snapper,
+        snaps: vec![
+            snapshot("9", "2026-12-10T00:00:00Z"),
+            snapshot("nightly-2026-12-24", "2026-12-24T00:00:00Z"),
+            snapshot("100", "2026-12-01T00:00:00Z"),
+            snapshot("20", "2026-12-20T00:00:00Z"),
+        ],
+    };
+    let snap_reversed = MockSnapshotProvider {
+        backend: SnapshotBackend::Snapper,
+        snaps: vec![
+            snapshot("20", "2026-12-20T00:00:00Z"),
+            snapshot("100", "2026-12-01T00:00:00Z"),
+            snapshot("nightly-2026-12-24", "2026-12-24T00:00:00Z"),
+            snapshot("9", "2026-12-10T00:00:00Z"),
+        ],
+    };
+    let fb1 = plan_package_rollback(&txw.deltas[0], &txw, &mgr, Some(&snap_unsorted))
+        .unwrap()
+        .snapshot_fallback
+        .unwrap();
+    let fb2 = plan_package_rollback(&txw.deltas[0], &txw, &mgr, Some(&snap_reversed))
+        .unwrap()
+        .snapshot_fallback
+        .unwrap();
+    assert_eq!(fb1.snapshot_id.as_deref(), Some("100"));
+    assert_eq!(fb1.snapshot_id, fb2.snapshot_id);
+    assert_eq!(fb1.command, fb2.command);
+    assert!(fb1.command.contains(&"100..0".to_string()));
+}
+
+#[test]
+fn parse_dep_spec_covers_all_operators_sonames_and_multi_constraints() {
+    let cases = [
+        ("foo=1:2.3.4-5", "foo", DepOp::Eq, Some("1:2.3.4-5"), false),
+        ("foo>=1:2.3.4-5", "foo", DepOp::Ge, Some("1:2.3.4-5"), false),
+        ("foo<=2.0-1", "foo", DepOp::Le, Some("2.0-1"), false),
+        ("foo>1.0-1", "foo", DepOp::Gt, Some("1.0-1"), false),
+        ("foo<1.0-1", "foo", DepOp::Lt, Some("1.0-1"), false),
+        ("foo", "foo", DepOp::Any, None, false),
+        (
+            "foo >= 1:2.3.4-5",
+            "foo",
+            DepOp::Ge,
+            Some("1:2.3.4-5"),
+            false,
+        ),
+        ("foo>=1.0-1 <2.0-1", "foo", DepOp::Ge, Some("1.0-1"), false),
+        ("foo>=1.0<2.0", "foo", DepOp::Ge, Some("1.0"), false),
+        (
+            "libpipewire-0.3.so=0-64",
+            "libpipewire-0.3.so",
+            DepOp::Eq,
+            Some("0-64"),
+            true,
+        ),
+        (
+            "libfoo.so.1=2-1",
+            "libfoo.so.1",
+            DepOp::Eq,
+            Some("2-1"),
+            true,
+        ),
+        ("libfoo.so", "libfoo.so", DepOp::Any, None, true),
+        ("foo.so.bar", "foo.so.bar", DepOp::Any, None, false),
+        (
+            "foo-not-a-soname",
+            "foo-not-a-soname",
+            DepOp::Any,
+            None,
+            false,
+        ),
+        (
+            "virtual-api=1:2.3-1",
+            "virtual-api",
+            DepOp::Eq,
+            Some("1:2.3-1"),
+            false,
+        ),
+        ("oldpkg>=1.0-1", "oldpkg", DepOp::Ge, Some("1.0-1"), false),
+    ];
+    for (raw, name, op, version, is_soname) in cases {
+        let parsed = parse_dep_spec(raw);
+        assert_eq!(parsed.name, name, "raw={raw}");
+        assert_eq!(parsed.op, op, "raw={raw}");
+        assert_eq!(parsed.version, version, "raw={raw}");
+        assert_eq!(parsed.is_soname, is_soname, "raw={raw}");
+    }
+}
+
+#[test]
+fn desc_parser_keeps_versioned_provides_and_replaces() {
+    let desc = "%NAME%\napp\n\n%VERSION%\n1:2.3-1\n\n%ARCH%\nx86_64\n\n%DEPENDS%\nlibfoo>=1:2.0-1\n\n%PROVIDES%\nvirtual-api=1:2.3-1\nlibapp.so.1=2-1\n\n%REPLACES%\noldpkg>=1.0-1\n";
+    let meta = nadi::sys::parse_local_desc(desc).unwrap();
+    assert_eq!(meta.provides.len(), 2);
+    assert_eq!(meta.replaces, vec!["oldpkg>=1.0-1"]);
+    let prov = parse_dep_spec(&meta.provides[0]);
+    assert_eq!(prov.name, "virtual-api");
+    assert_eq!(prov.version, Some("1:2.3-1"));
+    let so = parse_dep_spec(&meta.provides[1]);
+    assert!(so.is_soname);
+    assert_eq!(so.version, Some("2-1"));
+}
+
+fn plan_rollback_with_external_dep(dep_spec: &str) -> nadi::recovery::RollbackPlan {
+    let dir = TempDir::new().unwrap();
+    let db = LedgerDb::open_read_write(dir.path().join("deps.db")).unwrap();
+    let tx_id = db
+        .insert_sync_log_transaction(&SyncLogTransaction {
+            status: TransactionStatus::Completed,
+            pacman_cmd: Some("pacman -Syu".into()),
+            started_at: "2026-12-20T10:00:00Z".into(),
+            completed_at: Some("2026-12-20T10:00:08Z".into()),
+            log_path: "/var/log/pacman.log".into(),
+            log_offset_start: 0,
+            log_offset_end: Some(10),
+            snapshot_backend: None,
+            pre_snapshot_id: None,
+            post_snapshot_id: None,
+            deltas: vec![NewPackageDelta {
+                package_name: "foo".into(),
+                action: PackageAction::Upgraded,
+                old_version: Some("1:1.6.11-1".into()),
+                new_version: Some("1:1.6.12-1".into()),
+                arch: Some("x86_64".into()),
+                cached_old_path: None,
+                cached_new_path: None,
+                bump_class: BumpClass::Minor,
+            }],
+        })
+        .unwrap()
+        .unwrap();
+    let txw = db.get_transaction_with_deltas(tx_id).unwrap().unwrap();
+    let local_pkgs = vec![
+        LocalPackageMeta {
+            name: "foo".into(),
+            version: "1:1.6.12-1".into(),
+            arch: Some("x86_64".into()),
+            depends: vec![],
+            provides: vec![],
+            replaces: vec![],
+        },
+        LocalPackageMeta {
+            name: "blocker".into(),
+            version: "1.0-1".into(),
+            arch: Some("x86_64".into()),
+            depends: vec![dep_spec.into()],
+            provides: vec![],
+            replaces: vec![],
+        },
+    ];
+    let mgr = MockRecoveryPkgMgr {
+        conf: PacmanConfig::default(),
+        local_pkgs,
+        archives: vec![],
+    };
+    plan_package_rollback(&txw.deltas[0], &txw, &mgr, None).unwrap()
+}
+
+#[test]
+fn check_dep_conflict_handles_every_operator_and_epoch_versions() {
+    let no_conflict = [
+        "foo=1:1.6.11-1",
+        "foo>=1:1.6.11-1",
+        "foo>1:1.6.10-1",
+        "foo<=1:1.6.11-1",
+        "foo<1:1.6.12-1",
+        "foo",
+        "foo>=1.0-1 <2.0-1",
+    ];
+    for spec in no_conflict {
+        let plan = plan_rollback_with_external_dep(spec);
+        assert!(
+            plan.unresolved_conflicts.is_empty(),
+            "expected no conflict for {spec}, got {:?}",
+            plan.unresolved_conflicts
+        );
+    }
+
+    let conflict = [
+        "foo=1:1.6.12-1",
+        "foo>=1:1.6.12-1",
+        "foo>1:1.6.11-1",
+        "foo<=1:1.6.10-1",
+        "foo<1:1.6.11-1",
+    ];
+    for spec in conflict {
+        let plan = plan_rollback_with_external_dep(spec);
+        assert!(
+            !plan.unresolved_conflicts.is_empty(),
+            "expected conflict for {spec}"
+        );
+        assert_eq!(plan.status, SafetyStatus::UnsafeBlocked);
+        assert_eq!(plan.unresolved_conflicts[0].blocker_package, "blocker");
+    }
+}
+
+#[test]
+fn versioned_provides_participate_in_rollback_conflict_checks() {
+    let dir = TempDir::new().unwrap();
+    let db = LedgerDb::open_read_write(dir.path().join("provides.db")).unwrap();
+    let tx_id = db
+        .insert_sync_log_transaction(&SyncLogTransaction {
+            status: TransactionStatus::Completed,
+            pacman_cmd: Some("pacman -Syu".into()),
+            started_at: "2026-12-20T10:00:00Z".into(),
+            completed_at: Some("2026-12-20T10:00:08Z".into()),
+            log_path: "/var/log/pacman.log".into(),
+            log_offset_start: 0,
+            log_offset_end: Some(10),
+            snapshot_backend: None,
+            pre_snapshot_id: None,
+            post_snapshot_id: None,
+            deltas: vec![NewPackageDelta {
+                package_name: "provider-pkg".into(),
+                action: PackageAction::Upgraded,
+                old_version: Some("1:2.0-1".into()),
+                new_version: Some("1:2.1-1".into()),
+                arch: Some("x86_64".into()),
+                cached_old_path: None,
+                cached_new_path: None,
+                bump_class: BumpClass::Minor,
+            }],
+        })
+        .unwrap()
+        .unwrap();
+    let txw = db.get_transaction_with_deltas(tx_id).unwrap().unwrap();
+    let local_pkgs = vec![
+        LocalPackageMeta {
+            name: "provider-pkg".into(),
+            version: "1:2.1-1".into(),
+            arch: Some("x86_64".into()),
+            depends: vec![],
+            provides: vec!["virtual-api=1:2.1-1".into()],
+            replaces: vec!["legacy-api>=1:2.0-1".into()],
+        },
+        LocalPackageMeta {
+            name: "consumer".into(),
+            version: "1.0-1".into(),
+            arch: Some("x86_64".into()),
+            depends: vec!["virtual-api>=1:2.1-1".into()],
+            provides: vec![],
+            replaces: vec![],
+        },
+    ];
+    let mgr = MockRecoveryPkgMgr {
+        conf: PacmanConfig::default(),
+        local_pkgs,
+        archives: vec![],
+    };
+    let plan = plan_package_rollback(&txw.deltas[0], &txw, &mgr, None).unwrap();
+    assert_eq!(plan.status, SafetyStatus::UnsafeBlocked);
+    assert_eq!(plan.unresolved_conflicts.len(), 1);
+    assert_eq!(plan.unresolved_conflicts[0].blocker_package, "consumer");
+    assert_eq!(
+        plan.unresolved_conflicts[0].dependency_spec,
+        "virtual-api>=1:2.1-1"
+    );
+    assert!(
+        plan.unresolved_conflicts[0]
+            .detail
+            .contains("versioned provide")
+            && plan.unresolved_conflicts[0]
+                .detail
+                .contains("cannot be verified from local metadata"),
+        "detail={}",
+        plan.unresolved_conflicts[0].detail
+    );
+}
+
+#[test]
+fn snapshot_listing_failure_is_propagated_instead_of_reported_as_missing_id() {
+    use nadi::db::{NewPackageDelta, SyncLogTransaction, TransactionStatus};
+
+    let dir = TempDir::new().unwrap();
+    let db = LedgerDb::open_read_write(dir.path().join("snap-fail.db")).unwrap();
+    let tx_id = db
+        .insert_sync_log_transaction(&SyncLogTransaction {
+            status: TransactionStatus::Completed,
+            pacman_cmd: Some("pacman -S htop".into()),
+            started_at: "2026-12-20T10:00:00Z".into(),
+            completed_at: Some("2026-12-20T10:00:01Z".into()),
+            log_path: "/var/log/pacman.log".into(),
+            log_offset_start: 0,
+            log_offset_end: Some(1),
+            snapshot_backend: None,
+            pre_snapshot_id: None,
+            post_snapshot_id: None,
+            deltas: vec![NewPackageDelta {
+                package_name: "htop".into(),
+                action: PackageAction::Installed,
+                old_version: None,
+                new_version: Some("3.4.0-1".into()),
+                arch: Some("x86_64".into()),
+                cached_old_path: None,
+                cached_new_path: None,
+                bump_class: BumpClass::None,
+            }],
+        })
+        .unwrap()
+        .unwrap();
+    let txw = db.get_transaction_with_deltas(tx_id).unwrap().unwrap();
+    let mgr = MockRecoveryPkgMgr {
+        conf: PacmanConfig::default(),
+        local_pkgs: vec![],
+        archives: vec![],
+    };
+    let err = plan_package_rollback(&txw.deltas[0], &txw, &mgr, Some(&FailingSnapshotProvider))
+        .expect_err("listing failure must propagate");
+    assert!(err.to_string().contains("snapper list failed"), "err={err}");
+}
+
+#[test]
+fn non_numeric_snapshot_ids_use_date_then_id_ordering() {
+    use nadi::db::{NewPackageDelta, SyncLogTransaction, TransactionStatus};
+
+    fn snapshot(id: &str, date: &str) -> SnapshotInfo {
+        SnapshotInfo {
+            id: id.into(),
+            snapshot_type: "single".into(),
+            pre_number: None,
+            date: date.into(),
+            description: String::new(),
+        }
+    }
+
+    let dir = TempDir::new().unwrap();
+    let db = LedgerDb::open_read_write(dir.path().join("snap-text.db")).unwrap();
+    let tx_id = db
+        .insert_sync_log_transaction(&SyncLogTransaction {
+            status: TransactionStatus::Completed,
+            pacman_cmd: Some("pacman -S htop".into()),
+            started_at: "2026-12-20T10:00:00Z".into(),
+            completed_at: Some("2026-12-20T10:00:01Z".into()),
+            log_path: "/var/log/pacman.log".into(),
+            log_offset_start: 0,
+            log_offset_end: Some(1),
+            snapshot_backend: None,
+            pre_snapshot_id: None,
+            post_snapshot_id: None,
+            deltas: vec![NewPackageDelta {
+                package_name: "htop".into(),
+                action: PackageAction::Installed,
+                old_version: None,
+                new_version: Some("3.4.0-1".into()),
+                arch: Some("x86_64".into()),
+                cached_old_path: None,
+                cached_new_path: None,
+                bump_class: BumpClass::None,
+            }],
+        })
+        .unwrap()
+        .unwrap();
+    let txw = db.get_transaction_with_deltas(tx_id).unwrap().unwrap();
+    let mgr = MockRecoveryPkgMgr {
+        conf: PacmanConfig::default(),
+        local_pkgs: vec![],
+        archives: vec![],
+    };
+
+    let provider = MockSnapshotProvider {
+        backend: SnapshotBackend::Snapper,
+        snaps: vec![
+            snapshot("beta", "2026-12-20T00:00:00Z"),
+            snapshot("alpha", "2026-12-20T00:00:00Z"),
+            snapshot("older", "2026-12-01T00:00:00Z"),
+        ],
+    };
+    let fb = plan_package_rollback(&txw.deltas[0], &txw, &mgr, Some(&provider))
+        .unwrap()
+        .snapshot_fallback
+        .unwrap();
+    assert_eq!(fb.snapshot_id.as_deref(), Some("beta"));
+
+    let provider_reversed = MockSnapshotProvider {
+        backend: SnapshotBackend::Snapper,
+        snaps: vec![
+            snapshot("older", "2026-12-01T00:00:00Z"),
+            snapshot("alpha", "2026-12-20T00:00:00Z"),
+            snapshot("beta", "2026-12-20T00:00:00Z"),
+        ],
+    };
+    let fb2 = plan_package_rollback(&txw.deltas[0], &txw, &mgr, Some(&provider_reversed))
+        .unwrap()
+        .snapshot_fallback
+        .unwrap();
+    assert_eq!(fb2.snapshot_id.as_deref(), Some("beta"));
+}
+
+#[test]
+fn unversioned_dependency_on_versioned_provide_does_not_false_block() {
+    let dir = TempDir::new().unwrap();
+    let db = LedgerDb::open_read_write(dir.path().join("provides-unversioned.db")).unwrap();
+    let tx_id = db
+        .insert_sync_log_transaction(&SyncLogTransaction {
+            status: TransactionStatus::Completed,
+            pacman_cmd: Some("pacman -Syu".into()),
+            started_at: "2026-12-20T10:00:00Z".into(),
+            completed_at: Some("2026-12-20T10:00:08Z".into()),
+            log_path: "/var/log/pacman.log".into(),
+            log_offset_start: 0,
+            log_offset_end: Some(10),
+            snapshot_backend: None,
+            pre_snapshot_id: None,
+            post_snapshot_id: None,
+            deltas: vec![NewPackageDelta {
+                package_name: "provider-pkg".into(),
+                action: PackageAction::Upgraded,
+                old_version: Some("1:2.0-1".into()),
+                new_version: Some("1:2.1-1".into()),
+                arch: Some("x86_64".into()),
+                cached_old_path: None,
+                cached_new_path: None,
+                bump_class: BumpClass::Minor,
+            }],
+        })
+        .unwrap()
+        .unwrap();
+    let txw = db.get_transaction_with_deltas(tx_id).unwrap().unwrap();
+    let local_pkgs = vec![
+        LocalPackageMeta {
+            name: "provider-pkg".into(),
+            version: "1:2.1-1".into(),
+            arch: Some("x86_64".into()),
+            depends: vec![],
+            provides: vec!["virtual-api=1:2.1-1".into()],
+            replaces: vec![],
+        },
+        LocalPackageMeta {
+            name: "consumer".into(),
+            version: "1.0-1".into(),
+            arch: Some("x86_64".into()),
+            depends: vec!["virtual-api".into()],
+            provides: vec![],
+            replaces: vec![],
+        },
+    ];
+    let mgr = MockRecoveryPkgMgr {
+        conf: PacmanConfig::default(),
+        local_pkgs,
+        archives: vec![],
+    };
+    let plan = plan_package_rollback(&txw.deltas[0], &txw, &mgr, None).unwrap();
+    assert!(plan.unresolved_conflicts.is_empty());
 }

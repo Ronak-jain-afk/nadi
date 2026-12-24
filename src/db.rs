@@ -669,18 +669,21 @@ impl LedgerDb {
     }
 
     /// Open (or create) the ledger read-write, configure `DELETE` journal mode,
-    /// enforce `0755` dir / `0644` file permissions on Unix, and apply migrations.
+    /// create new directories/files with owner-only (`0700`/`0600`) permissions
+    /// on Unix, strip world-accessible bits from an existing ledger file, and
+    /// apply migrations.
     pub fn open_read_write(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() && !parent.exists() {
-                fs::create_dir_all(parent).map_err(|e| NadiError::from_io(parent, e))?;
-                set_mode_best_effort(parent, 0o755);
+                create_private_dir_all(parent).map_err(|e| NadiError::from_io(parent, e))?;
+                set_mode_best_effort(parent, 0o700);
             }
         }
 
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
-        if path.exists() {
+        let db_existed = path.exists();
+        if db_existed {
             // SQLite silently falls back to read-only when opening an existing
             // non-writable file with SQLITE_OPEN_READ_WRITE. Probe writability
             // up front so mutating commands fail immediately with a clear error.
@@ -688,6 +691,8 @@ impl LedgerDb {
                 .write(true)
                 .open(&path)
                 .map_err(|e| NadiError::from_io(&path, e))?;
+        } else {
+            create_private_file(&path).map_err(|e| NadiError::from_io(&path, e))?;
         }
         let conn =
             Connection::open_with_flags(&path, flags).map_err(|e| map_open_error(&path, e))?;
@@ -699,7 +704,11 @@ impl LedgerDb {
         };
         db.configure_read_write()?;
         db.migrate()?;
-        set_mode_best_effort(&db.path, 0o644);
+        if db_existed {
+            strip_world_permissions_best_effort(&db.path);
+        } else {
+            set_mode_best_effort(&db.path, 0o600);
+        }
         Ok(db)
     }
 
@@ -1514,10 +1523,23 @@ impl LedgerDb {
         muted: bool,
         reason: Option<&str>,
     ) -> Result<String> {
-        let pattern = format!("{fingerprint_or_prefix}%");
+        let trimmed = fingerprint_or_prefix.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 64
+            || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err(NadiError::InvalidFingerprint {
+                raw: fingerprint_or_prefix.to_string(),
+                message: "expected 1-64 hexadecimal characters (SHA-256 hex or prefix)".into(),
+            });
+        }
+        // Fingerprints are stored lowercase; hex-only validation ensures GLOB
+        // metacharacters cannot be supplied.
+        let normalized = trimmed.to_ascii_lowercase();
+        let pattern = format!("{normalized}*");
         let mut stmt = self
             .conn
-            .prepare("SELECT fingerprint FROM noise_fingerprints WHERE fingerprint LIKE ?1 LIMIT 2")
+            .prepare("SELECT fingerprint FROM noise_fingerprints WHERE fingerprint GLOB ?1 LIMIT 2")
             .map_err(|e| NadiError::from_sqlite(&self.path, e))?;
         let matches: Vec<String> = stmt
             .query_map(params![pattern], |r| r.get(0))
@@ -1532,9 +1554,8 @@ impl LedgerDb {
             });
         }
         if matches.len() > 1 {
-            return Err(NadiError::InvalidTimestamp {
-                raw: fingerprint_or_prefix.to_string(),
-                message: "ambiguous fingerprint prefix; provide more characters".into(),
+            return Err(NadiError::AmbiguousFingerprint {
+                prefix: fingerprint_or_prefix.to_string(),
             });
         }
 
@@ -2145,11 +2166,30 @@ fn row_to_delta(row: &rusqlite::Row<'_>) -> rusqlite::Result<PackageDeltaRecord>
     })
 }
 
+fn json_column_error(
+    column_index: usize,
+    column_name: &'static str,
+    err: serde_json::Error,
+) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        column_index,
+        rusqlite::types::Type::Text,
+        Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("corrupt JSON in {column_name}: {err}"),
+        )),
+    )
+}
+
 fn row_to_boot_snapshot(row: &rusqlite::Row<'_>) -> rusqlite::Result<BootSnapshotRecord> {
     let sys_json: String = row.get(6)?;
     let user_json: String = row.get(7)?;
     let health_raw: String = row.get(10)?;
     let baseline_raw: String = row.get(11)?;
+    let failed_system_units = serde_json::from_str(&sys_json)
+        .map_err(|e| json_column_error(6, "failed_system_units_json", e))?;
+    let failed_user_units = serde_json::from_str(&user_json)
+        .map_err(|e| json_column_error(7, "failed_user_units_json", e))?;
     Ok(BootSnapshotRecord {
         id: row.get(0)?,
         boot_id: row.get(1)?,
@@ -2157,8 +2197,8 @@ fn row_to_boot_snapshot(row: &rusqlite::Row<'_>) -> rusqlite::Result<BootSnapsho
         recorded_at: row.get(3)?,
         kernel_version: row.get(4)?,
         last_transaction_id: row.get(5)?,
-        failed_system_units: serde_json::from_str(&sys_json).unwrap_or_default(),
-        failed_user_units: serde_json::from_str(&user_json).unwrap_or_default(),
+        failed_system_units,
+        failed_user_units,
         total_error_count: row.get(8)?,
         new_error_count: row.get(9)?,
         health_status: HealthStatus::parse(&health_raw),
@@ -2209,6 +2249,8 @@ fn row_to_blame_result(row: &rusqlite::Row<'_>) -> rusqlite::Result<BlameResultR
     let conf_raw: String = row.get(5)?;
     let reasons_json: String = row.get(8)?;
     let rollback_raw: Option<String> = row.get(9)?;
+    let reasons =
+        serde_json::from_str(&reasons_json).map_err(|e| json_column_error(8, "reasons_json", e))?;
     Ok(BlameResultRecord {
         id: row.get(0)?,
         boot_snapshot_id: row.get(1)?,
@@ -2218,7 +2260,7 @@ fn row_to_blame_result(row: &rusqlite::Row<'_>) -> rusqlite::Result<BlameResultR
         confidence: Confidence::parse(&conf_raw),
         old_version: row.get(6)?,
         new_version: row.get(7)?,
-        reasons: serde_json::from_str(&reasons_json).unwrap_or_default(),
+        reasons,
         rollback_status: rollback_raw.as_deref().map(RollbackStatus::parse),
         computed_at: row.get(10)?,
     })
@@ -2254,6 +2296,56 @@ fn map_open_error(path: &Path, err: rusqlite::Error) -> NadiError {
     }
     NadiError::from_sqlite(path, err)
 }
+
+#[cfg(unix)]
+fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir_all(path: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(path)
+}
+
+#[cfg(unix)]
+fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
+#[cfg(unix)]
+fn strip_world_permissions_best_effort(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = fs::metadata(path) {
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o007 != 0 {
+            let mut perms = meta.permissions();
+            perms.set_mode(mode & !0o007);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn strip_world_permissions_best_effort(_path: &Path) {}
 
 #[cfg(unix)]
 fn set_mode_best_effort(path: &Path, mode: u32) {

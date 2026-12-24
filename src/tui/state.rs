@@ -35,12 +35,6 @@ pub enum BlameFocus {
     Errors,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConfirmAction {
-    Rollback { summary: String },
-    Pin { package_name: String },
-}
-
 #[derive(Debug, Clone)]
 pub struct AppState {
     pub db_path: PathBuf,
@@ -48,7 +42,6 @@ pub struct AppState {
     pub tab: Tab,
     pub should_quit: bool,
     pub status_message: Option<String>,
-    pub confirm_modal: Option<ConfirmAction>,
     pub read_only_ledger: bool,
 
     pub transactions: Vec<TransactionWithDeltas>,
@@ -81,10 +74,9 @@ impl AppState {
             tab: Tab::Blame,
             should_quit: false,
             status_message: Some(
-                "1-3/Tab view | j/k move | r rollback | p pin | m mute | e explain | q quit"
+                "1-3/Tab view | j/k move | r rollback | p pin | m mute | e explain (CLI) | q quit"
                     .to_string(),
             ),
-            confirm_modal: None,
             read_only_ledger,
             transactions,
             selected_tx: 0,

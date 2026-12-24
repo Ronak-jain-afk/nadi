@@ -37,6 +37,12 @@ pub enum NadiError {
     #[error("No noise fingerprint matched '{prefix}'")]
     FingerprintNotFound { prefix: String },
 
+    #[error("Ambiguous noise fingerprint prefix '{prefix}'; provide more hexadecimal characters")]
+    AmbiguousFingerprint { prefix: String },
+
+    #[error("Invalid noise fingerprint '{raw}': {message}")]
+    InvalidFingerprint { raw: String, message: String },
+
     #[error("Configuration error: {0}")]
     Config(String),
 

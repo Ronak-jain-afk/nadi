@@ -11,10 +11,121 @@ use crate::error::{NadiError, Result};
 use crate::recorder::parse_archive_filename;
 use crate::traits::{
     CachedArchive, FailedUnit, JournalEntry, LocalPackageMeta, PackageManager, PacmanConfig,
-    SystemProbe,
+    SystemProbe, VersionOrdering,
 };
 
 pub const DEFAULT_LOCAL_DB_PATH: &str = "/var/lib/pacman/local";
+
+const UNAME_BIN: &str = "/usr/bin/uname";
+const JOURNALCTL_BIN: &str = "/usr/bin/journalctl";
+const SYSTEMCTL_BIN: &str = "/usr/bin/systemctl";
+const PACMAN_BIN: &str = "/usr/bin/pacman";
+const VERCMP_BIN: &str = "/usr/bin/vercmp";
+
+/// Build a command for a fixed system binary with a sanitized environment.
+pub fn sanitized_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env_clear();
+    cmd.env("PATH", "/usr/bin:/bin");
+    cmd.env("LC_ALL", "C");
+    cmd
+}
+
+/// Environment variables required by `systemctl --user` to reach the user
+/// session bus. Only this minimal allowlist is forwarded from the caller's
+/// environment; all other variables remain cleared.
+const USER_SESSION_ENV_VARS: &[&str] = &[
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "HOME",
+    "USER",
+    "LOGNAME",
+];
+
+fn user_session_env_from(
+    source: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<(&'static str, std::ffi::OsString)> {
+    USER_SESSION_ENV_VARS
+        .iter()
+        .filter_map(|key| source(key).map(|value| (*key, value)))
+        .collect()
+}
+
+/// Build a sanitized command for a user-scoped systemd query while forwarding
+/// only the minimal allowlisted session variables needed to locate the bus.
+pub fn sanitized_user_command(program: &str) -> Command {
+    let mut cmd = sanitized_command(program);
+    for (key, value) in user_session_env_from(|key| std::env::var_os(key)) {
+        cmd.env(key, value);
+    }
+    cmd
+}
+
+fn query_owner_result(
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> Result<Option<String>> {
+    if exit_code != Some(0) {
+        let stderr_trimmed = stderr.trim();
+        let no_owner = exit_code == Some(1)
+            && (stderr_trimmed.is_empty()
+                || stderr.to_ascii_lowercase().contains("no package owns"));
+        if no_owner {
+            return Ok(None);
+        }
+        let code = exit_code.map_or_else(|| "signal".to_string(), |c| c.to_string());
+        return Err(if stderr_trimmed.is_empty() {
+            NadiError::Config(format!("pacman -Qoq failed with exit status {code}"))
+        } else {
+            NadiError::Config(format!(
+                "pacman -Qoq failed with exit status {code}: {stderr_trimmed}"
+            ))
+        });
+    }
+    Ok(stdout
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(ToString::to_string))
+}
+
+fn command_failure(tool: &str, output: &std::process::Output) -> NadiError {
+    let code = output
+        .status
+        .code()
+        .map_or_else(|| "signal".to_string(), |c| c.to_string());
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if stderr.is_empty() {
+        NadiError::Config(format!("{tool} failed with exit status {code}"))
+    } else {
+        NadiError::Config(format!("{tool} failed with exit status {code}: {stderr}"))
+    }
+}
+
+fn is_missing_boot_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("no journal files")
+        || lower.contains("no such boot")
+        || lower.contains("boot id is not found")
+        || lower.contains("not found in journal")
+        || lower.contains("no such file or directory")
+}
+
+fn is_user_manager_unavailable(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("failed to connect to bus")
+        || lower.contains("failed to connect to user scope bus")
+        || lower.contains("no medium found")
+        || lower.contains("dbus_session_bus_address")
+}
+
+fn is_unit_not_found(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("could not be found")
+        || lower.contains("not found")
+        || lower.contains("no such file or directory")
+}
 
 /// Read-only production implementation of [`SystemProbe`].
 #[derive(Debug, Default, Clone)]
@@ -46,7 +157,7 @@ impl SystemProbe for RealSystemProbe {
                 return Ok(trimmed.to_string());
             }
         }
-        if let Ok(output) = Command::new("uname").arg("-r").output() {
+        if let Ok(output) = sanitized_command(UNAME_BIN).arg("-r").output() {
             if output.status.success() {
                 let s = String::from_utf8_lossy(&output.stdout).trim().to_string();
                 if !s.is_empty() {
@@ -59,7 +170,7 @@ impl SystemProbe for RealSystemProbe {
 
     fn journal_errors(&self, boot_selector: &str, min_priority: u8) -> Result<Vec<JournalEntry>> {
         let prio_arg = min_priority.min(7).to_string();
-        let output = match Command::new("journalctl")
+        let output = sanitized_command(JOURNALCTL_BIN)
             .args([
                 "-b",
                 boot_selector,
@@ -70,61 +181,59 @@ impl SystemProbe for RealSystemProbe {
                 "--no-pager",
             ])
             .output()
-        {
-            Ok(out) => out,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(err) => return Err(NadiError::from_io("journalctl", err)),
-        };
+            .map_err(|e| NadiError::from_io(JOURNALCTL_BIN, e))?;
 
         if !output.status.success() {
-            // Missing previous boot (e.g. -b -1/-2 on a fresh machine) or unreadable
-            // journal in a container degrades cleanly to empty results.
-            return Ok(Vec::new());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            // Previous boots may legitimately be absent on a fresh machine; current boot failure is fatal.
+            if boot_selector != "0" && is_missing_boot_stderr(&stderr) {
+                return Ok(Vec::new());
+            }
+            return Err(command_failure("journalctl", &output));
         }
 
         let text = String::from_utf8_lossy(&output.stdout);
-        Ok(parse_journal_jsonl(&text))
+        try_parse_journal_jsonl(&text)
     }
 
     fn failed_system_units(&self) -> Result<Vec<FailedUnit>> {
-        let output = match Command::new("systemctl")
+        let output = sanitized_command(SYSTEMCTL_BIN)
             .args(["--failed", "--output=json", "--no-pager"])
             .output()
-        {
-            Ok(out) => out,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(_) => return Ok(Vec::new()),
-        };
+            .map_err(|e| NadiError::from_io(SYSTEMCTL_BIN, e))?;
 
         if !output.status.success() {
-            return Ok(Vec::new());
+            return Err(command_failure("systemctl --failed", &output));
         }
 
         let text = String::from_utf8_lossy(&output.stdout);
-        Ok(parse_failed_units_json(&text, false))
+        try_parse_failed_units_json(&text, false)
     }
 
     fn failed_user_units(&self, uid: Option<u32>) -> Result<Vec<FailedUnit>> {
-        let mut cmd = Command::new("systemctl");
+        let mut cmd = sanitized_user_command(SYSTEMCTL_BIN);
         cmd.arg("--user");
         if let Some(u) = uid {
             cmd.arg(format!("--machine={u}@.host"));
         }
         cmd.args(["--failed", "--output=json", "--no-pager"]);
 
-        let output = match cmd.output() {
-            Ok(out) => out,
-            Err(_) => return Ok(Vec::new()),
-        };
+        let output = cmd
+            .output()
+            .map_err(|e| NadiError::from_io(SYSTEMCTL_BIN, e))?;
 
-        // Common in root TTY / oneshot service without DBUS_SESSION_BUS_ADDRESS:
-        // degrade cleanly; watchdog supplements user failures from journald.
         if !output.status.success() {
-            return Ok(Vec::new());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            // Common in a root TTY / oneshot service without a user D-Bus session:
+            // not configured is distinct from a broken systemctl invocation.
+            if is_user_manager_unavailable(&stderr) {
+                return Ok(Vec::new());
+            }
+            return Err(command_failure("systemctl --user --failed", &output));
         }
 
         let text = String::from_utf8_lossy(&output.stdout);
-        Ok(parse_failed_units_json(&text, true))
+        try_parse_failed_units_json(&text, true)
     }
 
     fn root_fstype(&self) -> Result<String> {
@@ -188,34 +297,37 @@ impl PackageManager for RealPackageManager {
     }
 
     fn query_owner(&self, path: &Path) -> Result<Option<String>> {
-        let output = match Command::new("pacman").args(["-Qoq"]).arg(path).output() {
-            Ok(out) => out,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(NadiError::from_io("pacman", err)),
-        };
-        if !output.status.success() {
-            return Ok(None);
-        }
-        let pkg = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .map(ToString::to_string);
-        Ok(pkg)
+        let output = sanitized_command(PACMAN_BIN)
+            .args(["-Qoq"])
+            .arg(path)
+            .output()
+            .map_err(|e| NadiError::from_io(PACMAN_BIN, e))?;
+        query_owner_result(
+            output.status.code(),
+            &String::from_utf8_lossy(&output.stdout),
+            &String::from_utf8_lossy(&output.stderr),
+        )
     }
 
     fn unit_fragment_path(&self, unit: &str, is_user: bool) -> Result<Option<PathBuf>> {
-        let mut cmd = Command::new("systemctl");
+        let mut cmd = if is_user {
+            sanitized_user_command(SYSTEMCTL_BIN)
+        } else {
+            sanitized_command(SYSTEMCTL_BIN)
+        };
         if is_user {
             cmd.arg("--user");
         }
         cmd.args(["show", "-p", "FragmentPath", "--value", unit]);
-        let output = match cmd.output() {
-            Ok(out) => out,
-            Err(_) => return Ok(None),
-        };
+        let output = cmd
+            .output()
+            .map_err(|e| NadiError::from_io(SYSTEMCTL_BIN, e))?;
         if !output.status.success() {
-            return Ok(None);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if is_unit_not_found(&stderr) || (is_user && is_user_manager_unavailable(&stderr)) {
+                return Ok(None);
+            }
+            return Err(command_failure("systemctl show", &output));
         }
         let trimmed = String::from_utf8_lossy(&output.stdout).trim().to_string();
         if trimmed.is_empty() {
@@ -235,17 +347,27 @@ impl PackageManager for RealPackageManager {
     }
 
     fn vercmp(&self, a: &str, b: &str) -> Result<Ordering> {
-        if let Ok(output) = Command::new("vercmp").args([a, b]).output() {
+        Ok(self.vercmp_with_source(a, b)?.ordering)
+    }
+
+    fn vercmp_with_source(&self, a: &str, b: &str) -> Result<VersionOrdering> {
+        if let Ok(output) = sanitized_command(VERCMP_BIN).args([a, b]).output() {
             if output.status.success() {
                 if let Ok(val) = String::from_utf8_lossy(&output.stdout)
                     .trim()
                     .parse::<i32>()
                 {
-                    return Ok(val.cmp(&0));
+                    return Ok(VersionOrdering {
+                        ordering: val.cmp(&0),
+                        approximate: false,
+                    });
                 }
             }
         }
-        Ok(vercmp_fallback(a, b))
+        Ok(VersionOrdering {
+            ordering: vercmp_fallback(a, b),
+            approximate: true,
+        })
     }
 
     fn scan_cache(&self, cache_dirs: &[PathBuf]) -> Result<Vec<CachedArchive>> {
@@ -279,19 +401,25 @@ impl PackageManager for RealPackageManager {
     }
 }
 
-/// Parse `journalctl -o json` JSONL output into structured [`JournalEntry`] items.
-pub fn parse_journal_jsonl(input: &str) -> Vec<JournalEntry> {
+/// Strictly parse `journalctl -o json` JSONL output, rejecting malformed records.
+pub fn try_parse_journal_jsonl(input: &str) -> Result<Vec<JournalEntry>> {
     let mut entries = Vec::new();
-    for line in input.lines() {
+    for (line_no, line) in input.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(value) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
+        let value = serde_json::from_str::<Value>(trimmed).map_err(|e| {
+            NadiError::Config(format!(
+                "malformed journalctl JSON on line {}: {e}",
+                line_no + 1
+            ))
+        })?;
         let Some(obj) = value.as_object() else {
-            continue;
+            return Err(NadiError::Config(format!(
+                "malformed journalctl JSON on line {}: expected an object",
+                line_no + 1
+            )));
         };
 
         let message = match obj.get("MESSAGE") {
@@ -342,22 +470,33 @@ pub fn parse_journal_jsonl(input: &str) -> Vec<JournalEntry> {
             realtime_timestamp,
         });
     }
-    entries
+    Ok(entries)
 }
 
-/// Parse `systemctl --failed --output=json` array output.
-pub fn parse_failed_units_json(input: &str, is_user: bool) -> Vec<FailedUnit> {
+/// Parse `journalctl -o json` JSONL output into structured [`JournalEntry`] items.
+pub fn parse_journal_jsonl(input: &str) -> Vec<JournalEntry> {
+    try_parse_journal_jsonl(input).unwrap_or_default()
+}
+
+/// Strictly parse `systemctl --failed --output=json` array output.
+pub fn try_parse_failed_units_json(input: &str, is_user: bool) -> Result<Vec<FailedUnit>> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(trimmed) else {
-        return Vec::new();
+    let value = serde_json::from_str::<Value>(trimmed)
+        .map_err(|e| NadiError::Config(format!("malformed systemctl JSON output: {e}")))?;
+    let Value::Array(items) = value else {
+        return Err(NadiError::Config(
+            "malformed systemctl JSON output: expected an array".to_string(),
+        ));
     };
     let mut out = Vec::new();
     for item in items {
         let Some(obj) = item.as_object() else {
-            continue;
+            return Err(NadiError::Config(
+                "malformed systemctl JSON output: expected unit objects".to_string(),
+            ));
         };
         let get_str = |k: &str| {
             obj.get(k)
@@ -365,10 +504,17 @@ pub fn parse_failed_units_json(input: &str, is_user: bool) -> Vec<FailedUnit> {
                 .unwrap_or_default()
                 .to_string()
         };
-        let unit = get_str("unit");
-        if unit.is_empty() {
-            continue;
-        }
+        let unit = obj
+            .get("unit")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .ok_or_else(|| {
+                NadiError::Config(
+                    "malformed systemctl JSON output: unit entry missing 'unit'".to_string(),
+                )
+            })?
+            .to_string();
         out.push(FailedUnit {
             unit,
             load: get_str("load"),
@@ -378,7 +524,12 @@ pub fn parse_failed_units_json(input: &str, is_user: bool) -> Vec<FailedUnit> {
             is_user,
         });
     }
-    out
+    Ok(out)
+}
+
+/// Parse `systemctl --failed --output=json` array output.
+pub fn parse_failed_units_json(input: &str, is_user: bool) -> Vec<FailedUnit> {
+    try_parse_failed_units_json(input, is_user).unwrap_or_default()
 }
 
 /// Read all `<dir>/<pkg>-<ver>/desc` files from a pacman local database directory.
@@ -467,8 +618,10 @@ pub fn compute_reverse_deps(
     for pkg in packages {
         providers.entry(&pkg.name).or_default().push(&pkg.name);
         for prov in &pkg.provides {
-            let p_name = strip_dep_name(prov);
-            providers.entry(p_name).or_default().push(&pkg.name);
+            let p_name = crate::recovery::parse_dep_spec(prov).name;
+            if !p_name.is_empty() {
+                providers.entry(p_name).or_default().push(&pkg.name);
+            }
         }
     }
 
@@ -476,7 +629,7 @@ pub fn compute_reverse_deps(
     let mut rev_map: HashMap<&str, HashSet<&str>> = HashMap::new();
     for pkg in packages {
         for dep in &pkg.depends {
-            let dep_name = strip_dep_name(dep);
+            let dep_name = crate::recovery::parse_dep_spec(dep).name;
             if let Some(owners) = providers.get(dep_name) {
                 for owner in owners {
                     if *owner != pkg.name.as_str() {
@@ -559,6 +712,10 @@ pub fn parse_pacman_conf_str(content: &str) -> PacmanConfig {
 }
 
 /// Pure-Rust fallback approximation of `vercmp` when `vercmp` binary is unavailable.
+///
+/// This is best-effort only. Safety-critical callers must consult
+/// [`traits::PackageManager::vercmp_with_source`] and block or warn when the
+/// result is marked approximate.
 pub fn vercmp_fallback(a: &str, b: &str) -> Ordering {
     let (ea, va, ra) = split_evr(a);
     let (eb, vb, rb) = split_evr(b);
@@ -566,17 +723,21 @@ pub fn vercmp_fallback(a: &str, b: &str) -> Ordering {
         .unwrap_or(0)
         .cmp(&eb.parse::<u64>().unwrap_or(0))
         .then_with(|| cmp_alpm_segment(va, vb))
-        .then_with(|| cmp_alpm_segment(ra, rb))
+        .then_with(|| match (ra, rb) {
+            // ALPM ignores pkgrel when either side omits it.
+            (Some(ra), Some(rb)) => cmp_alpm_segment(ra, rb),
+            _ => Ordering::Equal,
+        })
 }
 
-fn split_evr(ver: &str) -> (&str, &str, &str) {
+fn split_evr(ver: &str) -> (&str, &str, Option<&str>) {
     let (epoch, rest) = match ver.split_once(':') {
         Some((e, r)) => (e, r),
         None => ("0", ver),
     };
     let (pkgver, pkgrel) = match rest.rsplit_once('-') {
-        Some((v, r)) => (v, r),
-        None => (rest, "0"),
+        Some((v, r)) => (v, Some(r)),
+        None => (rest, None),
     };
     (epoch, pkgver, pkgrel)
 }
@@ -595,7 +756,25 @@ fn cmp_alpm_segment(a: &str, b: &str) -> Ordering {
             return ord;
         }
     }
-    ta.len().cmp(&tb.len())
+    let remaining = ta.get(tb.len()).or_else(|| tb.get(ta.len()));
+    match remaining {
+        // A trailing alphabetic suffix denotes a pre-release (1.0rc1 < 1.0).
+        Some(VerTok::Alpha(_)) => {
+            if ta.len() > tb.len() {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        Some(VerTok::Num(_)) => {
+            if ta.len() > tb.len() {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
+        None => Ordering::Equal,
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -635,4 +814,128 @@ fn tokenize_ver(s: &str) -> Vec<VerTok<'_>> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_session_env_allowlist_only_forwards_needed_keys() {
+        let vars = user_session_env_from(|key| match key {
+            "XDG_RUNTIME_DIR" => Some(std::ffi::OsString::from("/run/user/1000")),
+            "DBUS_SESSION_BUS_ADDRESS" => {
+                Some(std::ffi::OsString::from("unix:path=/run/user/1000/bus"))
+            }
+            "LD_PRELOAD" => Some(std::ffi::OsString::from("/tmp/evil.so")),
+            _ => None,
+        });
+        assert_eq!(
+            vars,
+            vec![
+                (
+                    "XDG_RUNTIME_DIR",
+                    std::ffi::OsString::from("/run/user/1000")
+                ),
+                (
+                    "DBUS_SESSION_BUS_ADDRESS",
+                    std::ffi::OsString::from("unix:path=/run/user/1000/bus")
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn sanitized_commands_have_minimal_environment() {
+        let baseline = sanitized_command("/usr/bin/env").output().unwrap();
+        assert!(baseline.status.success());
+        let mut keys: Vec<String> = String::from_utf8_lossy(&baseline.stdout)
+            .lines()
+            .filter_map(|line| line.split_once('=').map(|(k, _)| k.to_string()))
+            .collect();
+        keys.sort();
+        assert_eq!(keys, vec!["LC_ALL".to_string(), "PATH".to_string()]);
+
+        let user = sanitized_user_command("/usr/bin/env").output().unwrap();
+        assert!(user.status.success());
+        let allowed = [
+            "PATH",
+            "LC_ALL",
+            "XDG_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS",
+            "HOME",
+            "USER",
+            "LOGNAME",
+        ];
+        for line in String::from_utf8_lossy(&user.stdout).lines() {
+            let (key, _) = line.split_once('=').unwrap_or((line, ""));
+            assert!(allowed.contains(&key), "unexpected env key leaked: {key}");
+        }
+        let user_text = String::from_utf8_lossy(&user.stdout);
+        assert!(user_text.contains("LC_ALL=C"));
+        assert!(user_text.contains("PATH=/usr/bin:/bin"));
+    }
+
+    #[test]
+    fn strict_json_parsers_surface_malformed_output() {
+        assert!(try_parse_journal_jsonl("not-json").is_err());
+        assert!(try_parse_journal_jsonl("[]").is_err());
+        assert!(try_parse_journal_jsonl("42").is_err());
+        assert_eq!(
+            try_parse_journal_jsonl("{\"MESSAGE\":\"ok\"}")
+                .unwrap()
+                .len(),
+            1
+        );
+
+        assert!(try_parse_failed_units_json("not-json", false).is_err());
+        assert!(try_parse_failed_units_json("{}", false).is_err());
+        assert!(try_parse_failed_units_json("[1]", false).is_err());
+        assert!(try_parse_failed_units_json("[{}]", true).is_err());
+        assert!(try_parse_failed_units_json("[{\"unit\":\"x\"}]", true).is_ok());
+        assert!(try_parse_failed_units_json("[]", false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn stderr_classifiers_distinguish_expected_absence_from_errors() {
+        assert!(is_missing_boot_stderr(
+            "Failed to look up boot -1: No journal files were found"
+        ));
+        assert!(is_missing_boot_stderr("No such boot"));
+        assert!(!is_missing_boot_stderr("Permission denied"));
+
+        assert!(is_user_manager_unavailable(
+            "Failed to connect to user scope bus via local transport: $DBUS_SESSION_BUS_ADDRESS and $XDG_RUNTIME_DIR not defined"
+        ));
+        assert!(is_user_manager_unavailable(
+            "Failed to connect to bus: No medium found"
+        ));
+        assert!(!is_user_manager_unavailable(
+            "Failed to start systemctl.service"
+        ));
+
+        assert!(is_unit_not_found(
+            "Unit missing.service could not be found."
+        ));
+        assert!(is_unit_not_found("Unit foo.service not found"));
+        assert!(!is_unit_not_found("bus unavailable"));
+    }
+
+    #[test]
+    fn query_owner_result_only_degrades_code_1_no_owner() {
+        assert_eq!(
+            query_owner_result(Some(0), "linux\n", "").unwrap(),
+            Some("linux".into())
+        );
+        assert_eq!(query_owner_result(Some(0), "", "").unwrap(), None);
+        assert_eq!(
+            query_owner_result(Some(1), "", "error: No package owns /missing").unwrap(),
+            None
+        );
+        assert_eq!(query_owner_result(Some(1), "", "").unwrap(), None);
+        let err = query_owner_result(Some(1), "", "error: failed to initialize alpm").unwrap_err();
+        assert!(err.to_string().contains("failed to initialize alpm"));
+        assert!(query_owner_result(Some(2), "", "").is_err());
+        assert!(query_owner_result(None, "", "").is_err());
+    }
 }

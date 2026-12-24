@@ -3,7 +3,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -17,6 +16,8 @@ use crate::traits::{
 
 pub const DEFAULT_SNAPPER_CONFIG: &str = "root";
 pub const DEFAULT_TIMESHIFT_CONF: &str = "/etc/timeshift/timeshift.json";
+const SNAPPER_BIN: &str = "/usr/bin/snapper";
+const TIMESHIFT_BIN: &str = "/usr/bin/timeshift";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -67,27 +68,60 @@ pub struct DepSpec<'a> {
 
 /// Parse a pacman dependency specification like `libpipewire=1:1.6.12-1`,
 /// `glibc>=2.41`, or `libpipewire-0.3.so=0-64`.
+///
+/// Only the leading constraint of a multi-constraint string is parsed; the
+/// version ends at the next operator or whitespace.
 pub fn parse_dep_spec(spec: &str) -> DepSpec<'_> {
     let trimmed = spec.trim();
-    let (name, op, version) = if let Some((n, v)) = trimmed.split_once(">=") {
-        (n.trim(), DepOp::Ge, Some(v.trim()))
-    } else if let Some((n, v)) = trimmed.split_once("<=") {
-        (n.trim(), DepOp::Le, Some(v.trim()))
-    } else if let Some((n, v)) = trimmed.split_once('=') {
-        (n.trim(), DepOp::Eq, Some(v.trim()))
-    } else if let Some((n, v)) = trimmed.split_once('>') {
-        (n.trim(), DepOp::Gt, Some(v.trim()))
-    } else if let Some((n, v)) = trimmed.split_once('<') {
-        (n.trim(), DepOp::Lt, Some(v.trim()))
-    } else {
-        (trimmed, DepOp::Any, None)
+    let Some(op_idx) = trimmed.find(['<', '>', '=']) else {
+        return DepSpec {
+            name: trimmed,
+            op: DepOp::Any,
+            version: None,
+            is_soname: is_soname_name(trimmed),
+        };
     };
+    let name = trimmed[..op_idx].trim();
+    let rest = &trimmed[op_idx..];
+    let (op, after) = if let Some(r) = rest.strip_prefix(">=") {
+        (DepOp::Ge, r)
+    } else if let Some(r) = rest.strip_prefix("<=") {
+        (DepOp::Le, r)
+    } else if let Some(r) = rest.strip_prefix('=') {
+        (DepOp::Eq, r)
+    } else if let Some(r) = rest.strip_prefix('>') {
+        (DepOp::Gt, r)
+    } else if let Some(r) = rest.strip_prefix('<') {
+        (DepOp::Lt, r)
+    } else {
+        (DepOp::Any, rest)
+    };
+    let after_trimmed = after.trim_start();
+    let ver_end = after_trimmed
+        .find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '='))
+        .unwrap_or(after_trimmed.len());
+    let ver = &after_trimmed[..ver_end];
+    let version = if ver.is_empty() { None } else { Some(ver) };
     DepSpec {
         name,
         op,
         version,
-        is_soname: name.contains(".so"),
+        is_soname: is_soname_name(name),
     }
+}
+
+fn is_soname_name(name: &str) -> bool {
+    if let Some(base) = name.strip_suffix(".so") {
+        return !base.is_empty();
+    }
+    let Some((base, suffix)) = name.rsplit_once(".so.") else {
+        return false;
+    };
+    !base.is_empty()
+        && !suffix.is_empty()
+        && suffix
+            .split('.')
+            .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,7 +259,7 @@ pub fn plan_package_rollback(
                     tx.transaction.pre_snapshot_id.as_deref(),
                     tx.transaction.snapshot_backend,
                     snapshot_provider,
-                ),
+                )?,
             });
         }
     };
@@ -351,6 +385,8 @@ fn evaluate_rollback_plan(
     let mut unresolved_seen: HashSet<(String, String, String)> = HashSet::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut warned_sonames: HashSet<(String, String)> = HashSet::new();
+    let mut approximate_vercmp = false;
+    let mut warned_approximate: HashSet<(String, String, String)> = HashSet::new();
 
     let local_by_name: HashMap<&str, &LocalPackageMeta> =
         local_pkgs.iter().map(|m| (m.name.as_str(), m)).collect();
@@ -367,12 +403,13 @@ fn evaluate_rollback_plan(
             }
             for raw_dep in &pkg.depends {
                 let dep = parse_dep_spec(raw_dep);
-                let Some(matching_targets) = matching_target_names(&dep, &providers, &targets)
+                let Some(matching_targets) = matching_target_names(dep.name, &providers, &targets)
                 else {
                     continue;
                 };
-                for target_name in matching_targets {
-                    let target = &targets[&target_name];
+                for entry in matching_targets {
+                    let target_name = entry.owner;
+                    let target = &targets[target_name];
                     if dep.is_soname {
                         let key = (pkg.name.clone(), dep.name.to_string());
                         if warned_sonames.insert(key) {
@@ -384,7 +421,45 @@ fn evaluate_rollback_plan(
                         continue;
                     }
 
-                    let conflict = check_dep_conflict(&dep, &target.target_version, pkg_mgr)?;
+                    if entry.is_alias {
+                        if dep.version.is_none() {
+                            continue;
+                        }
+                        // Local metadata only records the currently installed
+                        // provide version. The old archive's provide version is
+                        // not available, so versioned virtual provides fail closed.
+                        let key = (pkg.name.clone(), raw_dep.clone(), target_name.to_string());
+                        if unresolved_seen.insert(key) {
+                            let local_provide = entry
+                                .provided_version
+                                .map(|v| format!("{}=v", v))
+                                .unwrap_or_else(|| "an unversioned provide".to_string());
+                            unresolved_conflicts.push(UnresolvedConflict {
+                                blocker_package: pkg.name.clone(),
+                                dependency_spec: raw_dep.clone(),
+                                target_package: target_name.to_string(),
+                                target_version: target.target_version.clone(),
+                                detail: format!(
+                                    "installed package '{}' requires versioned provide '{}', locally satisfied by {} from '{}'; the downgraded provide version for target {} {} cannot be verified from local metadata, so rollback is blocked for manual verification",
+                                    pkg.name, raw_dep, local_provide, target_name, target_name, target.target_version
+                                ),
+                            });
+                        }
+                        continue;
+                    }
+
+                    let (conflict, approximate) =
+                        check_dep_conflict(&dep, &target.target_version, pkg_mgr)?;
+                    if approximate {
+                        approximate_vercmp = true;
+                        let key = (pkg.name.clone(), raw_dep.clone(), target_name.to_string());
+                        if warned_approximate.insert(key) {
+                            warnings.push(format!(
+                                "APPROXIMATE_VERCMP: compared {} {} against {} {} without /usr/bin/vercmp; verify dependency safety manually",
+                                pkg.name, raw_dep, target_name, target.target_version
+                            ));
+                        }
+                    }
                     if !conflict {
                         continue;
                     }
@@ -410,12 +485,12 @@ fn evaluate_rollback_plan(
                             });
                         }
                     } else {
-                        let key = (pkg.name.clone(), raw_dep.clone(), target_name.clone());
+                        let key = (pkg.name.clone(), raw_dep.clone(), target_name.to_string());
                         if unresolved_seen.insert(key) {
                             unresolved_conflicts.push(UnresolvedConflict {
                                 blocker_package: pkg.name.clone(),
                                 dependency_spec: raw_dep.clone(),
-                                target_package: target_name.clone(),
+                                target_package: target_name.to_string(),
                                 target_version: target.target_version.clone(),
                                 detail: format!(
                                     "installed package '{}' requires '{}', but rollback targets {} {}",
@@ -541,7 +616,7 @@ fn evaluate_rollback_plan(
         None
     };
 
-    let status = if !unresolved_conflicts.is_empty() {
+    let status = if !unresolved_conflicts.is_empty() || approximate_vercmp {
         SafetyStatus::UnsafeBlocked
     } else if !missing_archives.is_empty() {
         SafetyStatus::PartialCacheMissing
@@ -568,7 +643,7 @@ fn evaluate_rollback_plan(
         tx.transaction.pre_snapshot_id.as_deref(),
         tx.transaction.snapshot_backend,
         snapshot_provider,
-    );
+    )?;
 
     Ok(RollbackPlan {
         status,
@@ -603,28 +678,58 @@ fn expand_preferred_arches(configured: &[String]) -> Vec<String> {
     out
 }
 
-fn build_providers_map(local_pkgs: &[LocalPackageMeta]) -> HashMap<&str, Vec<&str>> {
-    let mut map: HashMap<&str, Vec<&str>> = HashMap::new();
+#[derive(Debug, Clone, Copy)]
+struct ProviderEntry<'a> {
+    owner: &'a str,
+    is_alias: bool,
+    provided_version: Option<&'a str>,
+}
+
+fn build_providers_map<'a>(
+    local_pkgs: &'a [LocalPackageMeta],
+) -> HashMap<&'a str, Vec<ProviderEntry<'a>>> {
+    let mut map: HashMap<&'a str, Vec<ProviderEntry<'a>>> = HashMap::new();
     for pkg in local_pkgs {
-        map.entry(&pkg.name).or_default().push(&pkg.name);
+        map.entry(&pkg.name).or_default().push(ProviderEntry {
+            owner: &pkg.name,
+            is_alias: false,
+            provided_version: None,
+        });
         for prov in &pkg.provides {
-            let p_name = parse_dep_spec(prov).name;
-            map.entry(p_name).or_default().push(&pkg.name);
+            let spec = parse_dep_spec(prov);
+            if spec.name.is_empty() || spec.name == pkg.name {
+                continue;
+            }
+            let owners = map.entry(spec.name).or_default();
+            if !owners
+                .iter()
+                .any(|e| e.owner == pkg.name.as_str() && e.is_alias)
+            {
+                owners.push(ProviderEntry {
+                    owner: &pkg.name,
+                    is_alias: true,
+                    provided_version: spec.version,
+                });
+            }
         }
     }
     map
 }
 
-fn matching_target_names(
-    dep: &DepSpec<'_>,
-    providers: &HashMap<&str, Vec<&str>>,
+fn matching_target_names<'a>(
+    dep_name: &str,
+    providers: &HashMap<&str, Vec<ProviderEntry<'a>>>,
     targets: &HashMap<String, RollbackTarget>,
-) -> Option<Vec<String>> {
-    let owners = providers.get(dep.name)?;
+) -> Option<Vec<ProviderEntry<'a>>> {
+    let owners = providers.get(dep_name)?;
     let mut matched = Vec::new();
-    for owner in owners {
-        if targets.contains_key(*owner) && !matched.iter().any(|m: &String| m == owner) {
-            matched.push((*owner).to_string());
+    for entry in owners {
+        if targets.contains_key(entry.owner)
+            && !matched
+                .iter()
+                .any(|m: &ProviderEntry<'_>| m.owner == entry.owner && m.is_alias == entry.is_alias)
+        {
+            matched.push(*entry);
         }
     }
     if matched.is_empty() {
@@ -634,58 +739,93 @@ fn matching_target_names(
     }
 }
 
+/// Check whether an installed dependency constraint is satisfied by `target_version`.
+///
+/// Returns `(conflict, approximate)`. `approximate` is true when the comparison
+/// came from the best-effort pure-Rust fallback rather than ALPM's `vercmp`.
 fn check_dep_conflict(
     dep: &DepSpec<'_>,
     target_version: &str,
     pkg_mgr: &dyn PackageManager,
-) -> Result<bool> {
+) -> Result<(bool, bool)> {
     let Some(req_ver) = dep.version else {
-        return Ok(false);
+        return Ok((false, false));
     };
-    let ord = pkg_mgr.vercmp(target_version, req_ver)?;
+    let comparison = pkg_mgr.vercmp_with_source(target_version, req_ver)?;
     let conflict = match dep.op {
-        DepOp::Eq => ord != Ordering::Equal,
-        DepOp::Ge => ord == Ordering::Less,
-        DepOp::Gt => ord != Ordering::Greater,
-        DepOp::Le => ord == Ordering::Greater,
-        DepOp::Lt => ord != Ordering::Less,
+        DepOp::Eq => comparison.ordering != Ordering::Equal,
+        DepOp::Ge => comparison.ordering == Ordering::Less,
+        DepOp::Gt => comparison.ordering != Ordering::Greater,
+        DepOp::Le => comparison.ordering == Ordering::Greater,
+        DepOp::Lt => comparison.ordering != Ordering::Less,
         DepOp::Any => false,
     };
-    Ok(conflict)
+    Ok((conflict, comparison.approximate))
+}
+
+fn snapshot_sort_key(s: &SnapshotInfo) -> (u8, u64, &str, &str) {
+    match s.id.parse::<u64>() {
+        Ok(n) => (1, n, s.date.as_str(), s.id.as_str()),
+        Err(_) => (0, 0, s.date.as_str(), s.id.as_str()),
+    }
+}
+
+fn select_provider_snapshot_id(
+    pre_snapshot_id: Option<&str>,
+    provider: &dyn SnapshotProvider,
+) -> Result<Option<String>> {
+    if let Some(id) = pre_snapshot_id {
+        return Ok(Some(id.to_string()));
+    }
+    let list = provider.list_snapshots()?;
+    // Do not assume provider ordering. Prefer the numerically newest numeric
+    // ID; non-numeric IDs (and mixed sets) use a consistent total-order key.
+    Ok(list
+        .into_iter()
+        .max_by(|a, b| snapshot_sort_key(a).cmp(&snapshot_sort_key(b)))
+        .map(|s| s.id))
 }
 
 fn build_snapshot_fallback(
     pre_snapshot_id: Option<&str>,
     recorded_backend: Option<SnapshotBackend>,
     provider: Option<&dyn SnapshotProvider>,
-) -> Option<SnapshotFallback> {
+) -> Result<Option<SnapshotFallback>> {
     if let Some(prov) = provider {
         let backend = prov.backend_name();
-        let snap_id = pre_snapshot_id.map(ToString::to_string).or_else(|| {
-            prov.list_snapshots()
-                .ok()
-                .and_then(|mut list| list.pop().map(|s| s.id))
-        });
-        let id = snap_id.as_deref().unwrap_or("<SNAPSHOT_ID>");
+        let snap_id = select_provider_snapshot_id(pre_snapshot_id, prov)?;
         let note = match backend {
             SnapshotBackend::Snapper => {
-                "Note: /var/lib/nadi/ledger.db lives on /@; run 'nadi sync-log' after rebooting from a snapshot restore.".to_string()
+                if snap_id.is_some() {
+                    "Note: /var/lib/nadi/ledger.db lives on /@; run 'nadi sync-log' after rebooting from a snapshot restore.".to_string()
+                } else {
+                    "No concrete Snapper snapshot ID recorded. List snapshots with 'nadi snapshots' (or 'snapper list') and run the restore command manually after choosing one.".to_string()
+                }
             }
             SnapshotBackend::Timeshift => {
-                "Note: Timeshift restores root subvolume; run 'nadi sync-log' after rebooting.".to_string()
+                if snap_id.is_some() {
+                    "Note: Timeshift restores root subvolume; run 'nadi sync-log' after rebooting."
+                        .to_string()
+                } else {
+                    "No concrete Timeshift snapshot ID recorded. List snapshots with 'nadi snapshots' (or 'timeshift --list') and run the restore command manually after choosing one.".to_string()
+                }
             }
             SnapshotBackend::None => "No snapshot provider detected.".to_string(),
         };
-        return Some(SnapshotFallback {
+        let command = match snap_id.as_deref() {
+            Some(id) => prov.rollback_command(id),
+            None => Vec::new(),
+        };
+        return Ok(Some(SnapshotFallback {
             backend,
-            snapshot_id: snap_id.clone(),
-            command: prov.rollback_command(id),
+            snapshot_id: snap_id,
+            command,
             note,
-        });
+        }));
     }
 
     if let (Some(SnapshotBackend::Snapper), Some(pre)) = (recorded_backend, pre_snapshot_id) {
-        return Some(SnapshotFallback {
+        return Ok(Some(SnapshotFallback {
             backend: SnapshotBackend::Snapper,
             snapshot_id: Some(pre.to_string()),
             command: vec![
@@ -698,10 +838,10 @@ fn build_snapshot_fallback(
             ],
             note: "Snapper pre-snapshot recorded in ledger; run 'nadi sync-log' after restore."
                 .to_string(),
-        });
+        }));
     }
 
-    None
+    Ok(None)
 }
 
 /// Return the rollback commands that `--apply` must execute, in deterministic order.
@@ -719,16 +859,18 @@ pub fn apply_commands(plan: &RollbackPlan) -> Vec<&[String]> {
     commands
 }
 
-/// Format a shell command preview cleanly for TTY output.
+/// Quote a single argument for safe POSIX shell copy-paste.
+pub fn shell_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+/// Format a shell command preview cleanly and safely for TTY output.
+///
+/// Every argument is single-quoted so shell metacharacters cannot be interpreted
+/// when a user copies and pastes the command.
 pub fn format_command(cmd: &[String]) -> String {
     cmd.iter()
-        .map(|arg| {
-            if arg.contains(' ') || arg.contains('\'') {
-                format!("'{}'", arg.replace('\'', "'\\''"))
-            } else {
-                arg.clone()
-            }
-        })
+        .map(|arg| shell_quote(arg))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -1121,7 +1263,7 @@ impl RealSnapperProvider {
 
     pub fn is_available(config: &str) -> bool {
         let conf_path = PathBuf::from(format!("/etc/snapper/configs/{config}"));
-        conf_path.exists() && binary_exists("snapper")
+        conf_path.exists() && fixed_binary_exists(SNAPPER_BIN)
     }
 }
 
@@ -1141,21 +1283,27 @@ impl SnapshotProvider for RealSnapperProvider {
             "number,type,pre-number,date,description",
         ];
 
-        let output = Command::new("snapper").args(args).output();
+        let output = crate::sys::sanitized_command(SNAPPER_BIN)
+            .args(args)
+            .output();
         let out = match output {
             Ok(o) if o.status.success() => o,
             Ok(_) => {
                 // Retry with --no-dbus for raw TTY / chroot environments without D-Bus.
-                match Command::new("snapper").arg("--no-dbus").args(args).output() {
+                match crate::sys::sanitized_command(SNAPPER_BIN)
+                    .arg("--no-dbus")
+                    .args(args)
+                    .output()
+                {
                     Ok(o) if o.status.success() => o,
                     Ok(o) => {
                         let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
                         return Err(NadiError::Config(format!("snapper list failed: {stderr}")));
                     }
-                    Err(e) => return Err(NadiError::from_io("snapper", e)),
+                    Err(e) => return Err(NadiError::from_io(SNAPPER_BIN, e)),
                 }
             }
-            Err(e) => return Err(NadiError::from_io("snapper", e)),
+            Err(e) => return Err(NadiError::from_io(SNAPPER_BIN, e)),
         };
 
         let text = String::from_utf8_lossy(&out.stdout);
@@ -1180,7 +1328,7 @@ pub struct RealTimeshiftProvider;
 
 impl RealTimeshiftProvider {
     pub fn is_available(config_path: &Path) -> bool {
-        if !binary_exists("timeshift") {
+        if !fixed_binary_exists(TIMESHIFT_BIN) {
             return false;
         }
         let Ok(content) = fs::read_to_string(config_path) else {
@@ -1196,10 +1344,10 @@ impl SnapshotProvider for RealTimeshiftProvider {
     }
 
     fn list_snapshots(&self) -> Result<Vec<SnapshotInfo>> {
-        let output = Command::new("timeshift")
+        let output = crate::sys::sanitized_command(TIMESHIFT_BIN)
             .arg("--list")
             .output()
-            .map_err(|e| NadiError::from_io("timeshift", e))?;
+            .map_err(|e| NadiError::from_io(TIMESHIFT_BIN, e))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             return Err(NadiError::Config(format!(
@@ -1339,9 +1487,6 @@ pub fn parse_timeshift_list(input: &str) -> Vec<SnapshotInfo> {
     out
 }
 
-fn binary_exists(name: &str) -> bool {
-    let Some(paths) = std::env::var_os("PATH") else {
-        return false;
-    };
-    std::env::split_paths(&paths).any(|dir| dir.join(name).is_file())
+fn fixed_binary_exists(path: &str) -> bool {
+    Path::new(path).is_file()
 }

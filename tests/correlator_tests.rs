@@ -528,7 +528,7 @@ fn score_candidates_tie_breaks_deterministically_by_name() {
         fragments: HashMap::new(),
         local_pkgs: Vec::new(),
     };
-    let scored = score_candidates(&txs, &[], &[], &pkg_mgr, &[]);
+    let scored = score_candidates(&txs, &[], &[], &pkg_mgr, &[]).unwrap();
     assert_eq!(scored[0].score, scored[1].score);
     assert_eq!(scored[0].package_name, "alpha");
     assert_eq!(scored[1].package_name, "zeta");
@@ -629,7 +629,7 @@ fn wrapped_kernel_module_dump_lines_are_skipped_until_cpu_marker() {
         fragments: HashMap::new(),
         local_pkgs: Vec::new(),
     };
-    let scored = score_candidates(&txs, &[], &errors, &pkg_mgr, &[]);
+    let scored = score_candidates(&txs, &[], &errors, &pkg_mgr, &[]).unwrap();
     let pw = scored
         .iter()
         .find(|s| s.package_name == "pipewire")
@@ -874,4 +874,43 @@ fn live_blame_detects_correlated_new_errors_in_fallback_path() {
     let report = run_blame(&db, &probe, &pkg_mgr, Some("boot-live"), false, now).unwrap();
     assert_eq!(report.new_errors.len(), 3);
     assert_eq!(report.health_status, HealthStatus::Regressed);
+}
+
+#[test]
+fn vercmp_fallback_matches_alpm_fixture_cases() {
+    let raw = std::fs::read_to_string(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/vercmp/cases.tsv"),
+    )
+    .unwrap();
+    let mut checked = 0;
+    for line in raw.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\t').collect();
+        assert_eq!(parts.len(), 3, "bad vercmp fixture line: {line}");
+        let expected = match parts[2] {
+            "<" => Ordering::Less,
+            "=" => Ordering::Equal,
+            ">" => Ordering::Greater,
+            other => panic!("unexpected expected ordering: {other}"),
+        };
+        assert_eq!(
+            vercmp_fallback(parts[0], parts[1]),
+            expected,
+            "vercmp_fallback({:?}, {:?})",
+            parts[0],
+            parts[1]
+        );
+        let reversed = match expected {
+            Ordering::Less => Ordering::Greater,
+            Ordering::Equal => Ordering::Equal,
+            Ordering::Greater => Ordering::Less,
+        };
+        assert_eq!(vercmp_fallback(parts[1], parts[0]), reversed);
+        checked += 1;
+    }
+    assert!(checked >= 20);
 }

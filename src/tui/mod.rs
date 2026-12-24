@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use jiff::Timestamp;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Tabs, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Tabs, Wrap};
 use ratatui::Frame;
 
 use crate::config::DEFAULT_PACMAN_CONF;
@@ -20,7 +20,7 @@ use crate::db::LedgerDb;
 use crate::error::Result;
 use crate::recovery;
 use crate::sys::{RealPackageManager, RealSystemProbe};
-use crate::tui::state::{AppState, ConfirmAction, Tab};
+use crate::tui::state::{AppState, Tab};
 
 /// Launch the interactive TTY-first TUI using `ratatui::run(...)` so terminal
 /// raw mode and alternate screen are always cleanly restored on exit or panic.
@@ -98,68 +98,16 @@ pub fn render_app(frame: &mut Frame, state: &AppState) {
         Tab::Rollback => rollback::render(frame, chunks[1], state),
     }
 
-    let status_text = state
-        .status_message
-        .as_deref()
-        .unwrap_or("1-3/Tab view | j/k move | r rollback | p pin | m mute | e explain | q quit");
+    let status_text = state.status_message.as_deref().unwrap_or(
+        "1-3/Tab view | j/k move | r rollback | p pin | m mute | e explain (CLI) | q quit",
+    );
     let footer = Paragraph::new(status_text)
         .style(Style::default().fg(Color::Yellow))
         .wrap(Wrap { trim: true });
     frame.render_widget(footer, chunks[2]);
-
-    if let Some(ref modal) = state.confirm_modal {
-        render_confirm_modal(frame, area, modal);
-    }
 }
 
-fn render_confirm_modal(frame: &mut Frame, area: Rect, modal: &ConfirmAction) {
-    let width = area.width.saturating_sub(8).min(64);
-    let height = 7u16.min(area.height.saturating_sub(4));
-    let x = area.x + (area.width.saturating_sub(width)) / 2;
-    let y = area.y + (area.height.saturating_sub(height)) / 2;
-    let rect = Rect::new(x, y, width, height);
-
-    let body = match modal {
-        ConfirmAction::Rollback { summary } => format!(
-            "Dry-run preview ready:\n{summary}\n\nRun via CLI with 'sudo nadi rollback --apply' to confirm [y/N].\nPress Esc or n to close."
-        ),
-        ConfirmAction::Pin { package_name } => format!(
-            "Pin preview prepared for '{package_name}'.\nRun via CLI with 'sudo nadi pin {package_name} --apply' to confirm [y/N].\nPress Esc or n to close."
-        ),
-    };
-
-    frame.render_widget(Clear, rect);
-    let widget = Paragraph::new(body)
-        .style(Style::default().fg(Color::White))
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Plain)
-                .border_style(Style::default().fg(Color::Yellow))
-                .title(" Confirm [y/N] "),
-        )
-        .wrap(Wrap { trim: true });
-    frame.render_widget(widget, rect);
-}
-
-fn handle_key(state: &mut AppState, code: KeyCode, pkg_mgr: &RealPackageManager) {
-    if state.confirm_modal.is_some() {
-        match code {
-            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
-                state.confirm_modal = None;
-                state.set_notice("Cancelled (default N). No changes made.");
-            }
-            KeyCode::Char('y') | KeyCode::Char('Y') => {
-                state.confirm_modal = None;
-                state.set_notice(
-                    "Confirmed preview only: execute mutating commands from CLI with 'sudo nadi ... --apply'.",
-                );
-            }
-            _ => {}
-        }
-        return;
-    }
-
+pub fn handle_key(state: &mut AppState, code: KeyCode, pkg_mgr: &RealPackageManager) {
     match code {
         KeyCode::Char('q') => state.should_quit = true,
         KeyCode::Char('1') => state.tab = Tab::History,
@@ -189,33 +137,14 @@ fn handle_key(state: &mut AppState, code: KeyCode, pkg_mgr: &RealPackageManager)
             }
         }
         KeyCode::Char('e') => {
-            #[cfg(not(feature = "llm"))]
-            {
-                state.set_notice(
-                    "Built without optional 'llm' feature; deterministic analysis only.",
-                );
-            }
-            #[cfg(feature = "llm")]
-            {
-                let cfg = crate::llm::LlmConfig::from_env_and_args(None, None);
-                let url = cfg.url.clone();
-                let client = crate::llm::HttpLlmClient::new(cfg);
-                let badge = state.rollback_plan.as_ref().map(|p| p.status.tag());
-                match crate::llm::explain_with_fallback(&client, &url, &state.blame, badge) {
-                    crate::llm::ExplainOutcome::Explanation(text) => {
-                        let first = text
-                            .lines()
-                            .map(str::trim)
-                            .filter(|l| !l.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(" | ");
-                        state.set_notice(format!("LLM: {first}"));
-                    }
-                    crate::llm::ExplainOutcome::Unavailable(notice) => {
-                        state.set_notice(notice);
-                    }
-                }
-            }
+            state.set_notice(
+                "TUI stays offline: run 'nadi blame --explain' in the terminal for an optional local LLM explanation.",
+            );
+        }
+        KeyCode::Char('y') | KeyCode::Char('Y') => {
+            state.set_notice(
+                "TUI is preview-only: 'y' does not apply changes. Run the CLI command with 'sudo nadi ... --apply'.",
+            );
         }
         _ => {}
     }
@@ -306,13 +235,9 @@ fn preview_pin_for_selection(state: &mut AppState) {
         Ok(edit) => {
             state.ignore_pkg_preview = Some(edit);
             state.tab = Tab::Rollback;
-            if state.read_only_ledger {
-                state.set_notice(format!(
-                    "Dry-run IgnorePkg diff for '{pkg}'. Permission denied: re-run with sudo to apply."
-                ));
-            } else {
-                state.confirm_modal = Some(ConfirmAction::Pin { package_name: pkg });
-            }
+            state.set_notice(format!(
+                "Dry-run IgnorePkg diff for '{pkg}': no changes applied. Run 'sudo nadi pin {pkg} --apply' from the CLI to apply."
+            ));
         }
         Err(e) => {
             state.set_notice(format!("IgnorePkg preview failed: {e}"));

@@ -136,31 +136,39 @@
 
 ## 2. Risky Code and Vulnerabilities
 
-### R1. Diagnostic commands silently return empty results on failures
+### R1. Diagnostic commands silently return empty results on failures — **FIXED**
 - **File:** `src/sys.rs:60-125`, `175-250`
 - **Problem:** `journal_errors`, `failed_system_units`, `failed_user_units`, `unit_fragment_path`, `vercmp`, and `query_owner` swallow non-zero exits and many spawn errors, returning `Ok(Vec::new())`, `Ok(None)`, or a fallback result.
 - **Impact:** Permission denied, missing D-Bus, malformed tool output, or a broken systemd/journal can look exactly like "no errors" or "no failed units", producing a false `Healthy` status. This is a diagnostic false-negative risk, especially in recovery scenarios.
 - **Fix:** Distinguish "not present/not configured" from "execution failed/permission denied". At minimum emit warnings/status fields in reports and avoid marking a boot healthy when data collection failed.
+- **Status:** **FIXED** (2026-12-24).
+- **Fix applied:** `RealSystemProbe` and `RealPackageManager` now propagate non-zero exits, spawn failures, and malformed JSON output (`try_parse_journal_jsonl`, `try_parse_failed_units_json`) instead of returning empty data; only expected absences (missing prior boot journals, unit not found, unavailable user D-Bus manager, absent `pacman` owner at exit code 1) degrade to empty/`None`. `systemctl --user` queries forward only a minimal allowlisted user-session environment (`XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`, `HOME`, `USER`, `LOGNAME`) so `env_clear()` does not silently break user-unit checks. Downstream `correlator::run_blame`/`score_candidates` now propagate probe errors rather than swallowing them; the watchdog CLI catches probe errors at the oneshot service boundary, logs a warning, skips persisting a misleading snapshot, and still exits `0` per the documented service contract. Added strict-parser, environment-sanitization, exit-code-classification, and watchdog-error tests in `src/sys.rs` and `src/cli.rs`. Verified with `cargo fmt --check`, `cargo test`, and `cargo clippy --all-targets -- -D warnings`.
 
-### R2. External binaries are resolved from `PATH` in root contexts
+### R2. External binaries are resolved from `PATH` in root contexts — **FIXED**
 - **File:** `src/sys.rs:49,62,90,108,191,208,238`; `src/recovery.rs:1012-1063`
 - **Problem:** `uname`, `journalctl`, `systemctl`, `pacman`, `vercmp`, `snapper`, and `timeshift` are invoked via bare names. In hooks, systemd services, or sudo environments, a hijacked `PATH` could execute attacker binaries as root.
 - **Impact:** Local privilege escalation if an attacker can influence `PATH` or write to an early `PATH` directory.
 - **Fix:** Resolve fixed system binaries via absolute paths (`/usr/bin/...`) or validate paths. Keep environment sanitized when spawning children.
+- **Status:** **FIXED** (2026-12-24).
+- **Fix applied:** Added `sys::sanitized_command`, which clears the child environment and sets a fixed safe `PATH`/`LC_ALL`, and routed all `uname`, `journalctl`, `systemctl`, `pacman`, `vercmp`, `snapper`, and `timeshift` invocations through absolute `/usr/bin/...` paths. Rollback `--apply` command execution now resolves allowlisted binaries (`sudo`, `pacman`, `snapper`, `timeshift`) to absolute paths, rejects non-allowlisted direct executables, and validates/resolves the target executable after `sudo` instead of allowing arbitrary second arguments. Added allowlist/argument-resolution tests in `src/cli.rs`. Verified with `cargo fmt --check`, `cargo test`, and `cargo clippy --all-targets -- -D warnings`.
 
-### R3. Shell-quoting preview is incomplete and unsafe for copy-paste
+### R3. Shell-quoting preview is incomplete and unsafe for copy-paste — **FIXED**
 - **File:** `src/recovery.rs:708-718`
 - **Problem:** `format_command` quotes arguments only when they contain a space or single quote. Shell metacharacters such as `$`, `;`, `&`, backticks, `"`, newlines, `(`, and `)` are left unquoted.
 - **Impact:** A malicious/crafted cache or config path displayed in the rollback preview can inject commands if the user copies and pastes the printed command.
 - **Fix:** Single-quote every argument and escape embedded single quotes, e.g. shell-words style; test with metacharacter-containing paths.
+- **Status:** **FIXED** (2026-12-24).
+- **Fix applied:** Added `recovery::shell_quote` and changed `recovery::format_command` to single-quote every argument while escaping embedded single quotes as `'\''`, so shell metacharacters (`$`, backticks, `;`, `&`, quotes, newlines) cannot be interpreted when previews are copied and pasted. Added metacharacter/newline/empty-argument coverage in `tests/recovery_tests.rs`. Verified with `cargo fmt --check`, `cargo test`, and `cargo clippy --all-targets -- -D warnings`.
 
-### R4. `vercmp_fallback` is only an approximation of ALPM version ordering
+### R4. `vercmp_fallback` is only an approximation of ALPM version ordering — **FIXED**
 - **File:** `src/sys.rs:559-610`
 - **Problem:** The fallback tokenizes ASCII alphanumeric runs and compares numeric/alpha tokens, but does not implement all ALPM `vercmp` edge cases (leading zeros, separators, special characters, epoch/pkgrel edge cases). `RealPackageManager::vercmp` silently uses it when `vercmp` is absent or fails.
 - **Impact:** Dependency safety checks may accept a version that real `pacman`/`libalpm` considers conflicting, or block a valid rollback.
 - **Fix:** Treat fallback as best-effort and emit a prominent warning or `UnsafeBlocked` when safety-critical comparisons use the approximation; add differential tests against real `vercmp` fixtures.
+- **Status:** **FIXED** (2026-12-24).
+- **Fix applied:** Added `PackageManager::vercmp_with_source` returning `VersionOrdering { ordering, approximate }`; `RealPackageManager` marks any result from `vercmp_fallback` as approximate. `check_dep_conflict` propagates the approximation flag, `evaluate_rollback_plan` emits an `APPROXIMATE_VERCMP` warning and forces `SafetyStatus::UnsafeBlocked` whenever a safety-critical dependency comparison used the fallback. Improved fallback ALPM behavior for omitted `pkgrel` and prerelease suffixes, and added fixture cases captured from `/usr/bin/vercmp` plus an approximate-flag rollback test. Verified with `cargo fmt --check`, `cargo test`, and `cargo clippy --all-targets -- -D warnings`.
 
-### R5. Deserialization failures silently become empty data
+### R5. Deserialization failures silently become empty data — **FIXED**
 - **File:** `src/db.rs:2160-2161`, `2221`
 - **Problem:**
   ```rust
@@ -170,52 +178,68 @@
   ```
 - **Impact:** Corrupted JSON in SQLite silently erases failed-unit history or blame reasons, hiding regressions from future baseline diffs.
 - **Fix:** Return a proper DB/data corruption error, or at least record/log a warning and avoid using empty data as a baseline.
+- **Status:** **FIXED** (2026-12-24).
+- **Fix applied:** Replaced all three `serde_json::from_str(...).unwrap_or_default()` row decoders in `src/db.rs` (`failed_system_units_json`, `failed_user_units_json`, `reasons_json`) with `rusqlite::Error::FromSqlConversionFailure` mapping that names the corrupt column. `LedgerDb` callers now surface a structured `NadiError::Database` error instead of silently treating corrupt history as empty data. Added corruption tests in `tests/watchdog_tests.rs`. Verified with `cargo fmt --check`, `cargo test`, and `cargo clippy --all-targets -- -D warnings`.
 
-### R6. World-readable ledger may expose sensitive journal data
+### R6. World-readable ledger may expose sensitive journal data — **FIXED**
 - **File:** `src/db.rs:673-705`, `README.md` permissions/security model
 - **Problem:** `/var/lib/nadi/ledger.db` is explicitly created `0644` and directory `0755`. The database stores raw normalized/sample journal messages (`noise_fingerprints.sample_message`, `boot_errors.raw_excerpt`), which may contain hostnames, paths, usernames, service identifiers, and command lines.
 - **Impact:** Any local user can read diagnostic journal excerpts and package history. This is intentional for non-root read access, but privacy risk is not called out strongly.
 - **Fix:** Consider `0600` default for the DB with a dedicated group/ACL, or sanitize/redact stored excerpts. Document that the ledger is world-readable.
+- **Status:** **FIXED** (2026-12-24).
+- **Fix applied:** New ledger directories are created with `0700` and new ledger files with `0600` (pre-creating the file `0600` on Unix to avoid a permissive creation window); existing ledger files have world-accessible bits stripped while preserving group permissions so administrators can explicitly opt in to trusted group read access. Updated README permissions/security docs with the default owner-only model and opt-in read-only group instructions, and updated permission assertions in `tests/recorder_tests.rs` plus an existing-ledger hardening test in `tests/watchdog_tests.rs`. Verified with `cargo fmt --check`, `cargo test`, and `cargo clippy --all-targets -- -D warnings`.
 
-### R7. Snapshot fallback can emit a placeholder command as if usable
+### R7. Snapshot fallback can emit a placeholder command as if usable — **FIXED**
 - **File:** `src/recovery.rs:648-690`
 - **Problem:** `build_snapshot_fallback` uses `prov.list_snapshots().ok().and_then(...)` and falls back to `<SNAPSHOT_ID>`; it still constructs `snapper undochange <SNAPSHOT_ID>..0`. Additionally, selecting `.pop()` assumes provider list ordering.
 - **Impact:** User may copy an invalid command, or restore an unexpectedly chosen snapshot if provider ordering changes.
 - **Fix:** Only emit a fallback command when a concrete snapshot ID is known; otherwise show guidance to list snapshots manually.
+- **Status:** **FIXED** (2026-12-24).
+- **Fix applied:** Added deterministic `select_provider_snapshot_id` (prefers the recorded pre-snapshot ID, otherwise selects via a total-order key: numeric IDs first by numeric value, non-numeric IDs by date then ID) and changed `build_snapshot_fallback` to return `Result` so snapshot listing failures propagate instead of being reported as an unknown ID. The fallback leaves `command` empty when no concrete snapshot ID is recorded, with guidance to run `nadi snapshots` / manual restore; CLI and TUI previews only print restore commands when non-empty. Added tests for missing-ID guidance, listing-failure propagation, mixed numeric/non-numeric IDs, and order-independent snapshot selection in `tests/recovery_tests.rs`. Verified with `cargo fmt --check`, `cargo test`, and `cargo clippy --all-targets -- -D warnings`.
 
-### R8. TUI `e` key blocks the UI on network I/O
+### R8. TUI `e` key blocks the UI on network I/O — **FIXED**
 - **File:** `src/tui/mod.rs:191-210`
 - **Problem:** Pressing `e` synchronously constructs and calls the LLM client inside the event loop. The HTTP timeout can be up to 15 seconds (plus 3s connect), freezing the TUI with no progress indication.
 - **Impact:** Apparent hang in a raw TTY during recovery; repeated key presses can stack delays.
 - **Fix:** Do not perform blocking HTTP in the TUI event loop; show a message directing to `nadi blame --explain`, or use a non-blocking/background request with cancellation.
+- **Status:** **FIXED** (2026-12-24).
+- **Fix applied:** Removed the synchronous LLM client construction/HTTP call from the `e` key handler in `src/tui/mod.rs`; the key now only sets an offline notice directing users to `nadi blame --explain`. Updated the footer, README keybinding docs, and added a TUI key-handler regression test in `tests/recovery_tests.rs`. Verified with `cargo fmt --check`, `cargo test`, `cargo test --no-default-features`, and `cargo clippy --all-targets -- -D warnings`.
 
-### R9. `set_noise_muted` misuses `InvalidTimestamp` and SQL `LIKE` wildcards
+### R9. `set_noise_muted` misuses `InvalidTimestamp` and SQL `LIKE` wildcards — **FIXED**
 - **File:** `src/db.rs:1511-1548`
 - **Problems:**
   - Ambiguous prefixes return `NadiError::InvalidTimestamp` with `"ambiguous fingerprint prefix"`, which is misleading and breaks error classification.
   - `LIKE ?1` treats `%` and `_` in the user-provided prefix as wildcards.
 - **Impact:** Incorrect error reporting; a crafted prefix can match unintended fingerprints or trigger ambiguity errors unexpectedly.
 - **Fix:** Add an `AmbiguousFingerprint` error variant, validate input as hex, and use `GLOB` or escape `LIKE` wildcards.
+- **Status:** **FIXED** (2026-12-24).
+- **Fix applied:** Added `NadiError::AmbiguousFingerprint` and `NadiError::InvalidFingerprint` in `src/error.rs`. `LedgerDb::set_noise_muted` now rejects empty, over-64-character, or non-hex prefixes with `InvalidFingerprint`, lowercases valid hex, and matches with `GLOB` against `normalized*` (wildcard characters are impossible after hex validation); ambiguity returns `AmbiguousFingerprint`. Added tests for wildcard rejection, hex validation, ambiguity classification, and case-insensitive unique prefix resolution in `tests/watchdog_tests.rs`. Verified with `cargo fmt --check`, `cargo test`, and `cargo clippy --all-targets -- -D warnings`.
 
-### R10. TUI key `y` does not apply pending actions
+### R10. TUI key `y` does not apply pending actions — **FIXED**
 - **File:** `src/tui/mod.rs:145-160`, `src/tui/mod.rs:115-137`
 - **Problem:** Confirmation modal accepts `y`, but only sets a notice "Confirmed preview only...". This is safer than executing mutations, but conflicts with the modal's `[y/N]` visual affordance and README recovery guidance; `ConfirmAction::Rollback` is never constructed.
 - **Impact:** Misleading UX; user may believe a pin/rollback was applied.
 - **Fix:** Either make `y` explicitly unavailable in the TUI modal (e.g., "Press Esc to close; execute via CLI"), or implement a clearly scoped apply flow. Remove dead modal branch.
+- **Status:** **FIXED** (2026-12-24).
+- **Fix applied:** Removed the unused `ConfirmAction` enum and preview modal entirely (both rollback and pin variants were unreachable because the TUI always opens the ledger read-only). Pressing `p` now renders the dry-run IgnorePkg diff and sets a notice instructing users to run `sudo nadi pin <pkg> --apply` from the CLI; pressing `y`/`Y` explicitly reports that the TUI is preview-only and applies nothing. Updated README TUI safety notes and production `p`/`y` key-handler tests in `tests/recovery_tests.rs`. Verified with `cargo fmt --check`, `cargo test`, and `cargo clippy --all-targets -- -D warnings`.
 
-### R11. `check_dep_conflict` and `parse_dep_spec` edge cases
+### R11. `check_dep_conflict` and `parse_dep_spec` edge cases — **FIXED**
 - **File:** `src/recovery.rs:78-104`, `619-645`
 - **Problem:** `parse_dep_spec` detects sonames by `name.contains(".so")`, which can misclassify unusual package names; `check_dep_conflict` handles `Eq/Ge/Gt/Le/Lt/Any` but has no explicit test for all operators and multi-constraint strings. The closure checks dependencies only through exact versions/`providers`, and `provides` comparisons use `strip_dep_name` without validating versioned provides.
 - **Impact:** Missed or false dependency conflicts for unusual package metadata.
 - **Fix:** Tighten soname detection to versioned `.so` patterns (`name.ends_with(".so")` or `.so.N`), add fixture tests for all operators, versioned provides/replaces, and Arch epoch/version formats.
+- **Status:** **FIXED** (2026-12-24).
+- **Fix applied:** Replaced `name.contains(".so")` with `is_soname_name`, accepting only `.so` or `.so.<numeric segments>` names with a non-empty library base. `parse_dep_spec` now locates the first comparison operator and trims the version at whitespace or the next operator, handling `=`, `>=`, `<=`, `>`, `<`, bare names, epochs, and multi-constraint strings without misclassifying unrelated names. `build_providers_map` now retains provider entries with their recorded provide versions, including soname aliases so soname dependencies still emit `SONAME_CHECK_RECOMMENDED` warnings before any version comparison, skips empty/self aliases, and `correlator.rs`/`sys.rs` now use `parse_dep_spec` instead of `strip_dep_name`. Versioned alias provides fail closed into an unresolved conflict because the downgraded archive's provide version is not available in local metadata; unversioned alias dependencies remain unaffected, and own-name dependencies still compare against the target version. Added parser/operator/versioned-provides/fail-closed/unversioned-dependency/desc-fixture tests in `tests/recovery_tests.rs`. Verified with `cargo fmt --check`, `cargo test`, and `cargo clippy --all-targets -- -D warnings`.
 
 ---
 
 ## 3. Dead Code and Unused Surface
 
-### D1. `ConfirmAction::Rollback` is never constructed
+### D1. `ConfirmAction::Rollback` is never constructed — **FIXED**
 - **Files:** `src/tui/state.rs:37-41`, `src/tui/mod.rs:123-125`
 - **Finding:** Only `ConfirmAction::Pin` is created (`src/tui/mod.rs:314`). The `Rollback` variant and its modal text are dead branches.
+- **Status:** **FIXED** (2026-12-24).
+- **Fix applied:** Removed the entire unused confirmation-modal surface (`ConfirmAction`, `confirm_modal`, `render_confirm_modal`) as part of R10; the TUI is now consistently preview-only with CLI apply guidance and tests covering the real `p`/`y` key path.
 
 ### D2. `AppState.db_path` is stored but never read
 - **File:** `src/tui/state.rs:45-46`, construction at `71-85`
