@@ -94,12 +94,15 @@ sudo pacman -U https://github.com/Ronak-jain-afk/nadi/releases/download/v0.1.2/n
 ### Build the Arch Package from Source
 
 ```bash
-git clone https://github.com/Ronak-jain-afk/nadi.git && cd nadi/packaging && makepkg -si
+git clone https://github.com/Ronak-jain-afk/nadi.git
+cd nadi/packaging
+makepkg -si
 ```
 
-`makepkg` leaves ignored source extraction, build output, and package archives under `packaging/`. Remove them with:
+`makepkg` leaves ignored source extraction, build output, and package archives under `packaging/`. Return to the repository root and remove them with:
 
 ```bash
+cd ..
 ./packaging/clean.sh
 ```
 

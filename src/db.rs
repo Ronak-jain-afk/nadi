@@ -110,7 +110,6 @@ CREATE TABLE IF NOT EXISTS blame_results (
     old_version       TEXT,
     new_version       TEXT,
     reasons_json      TEXT    NOT NULL,
-    rollback_status   TEXT    CHECK (rollback_status IN ('safe', 'co_downgrade_required', 'cache_missing', 'unsafe_blocked')),
     computed_at       TEXT    NOT NULL,
     UNIQUE (boot_snapshot_id, package_name)
 );
@@ -451,34 +450,6 @@ impl Confidence {
             Self::Low => "low",
         }
     }
-
-    pub fn parse(raw: &str) -> Self {
-        match raw {
-            "high" => Self::High,
-            "medium" => Self::Medium,
-            _ => Self::Low,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RollbackStatus {
-    Safe,
-    CoDowngradeRequired,
-    CacheMissing,
-    UnsafeBlocked,
-}
-
-impl RollbackStatus {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Safe => "safe",
-            Self::CoDowngradeRequired => "co_downgrade_required",
-            Self::CacheMissing => "cache_missing",
-            Self::UnsafeBlocked => "unsafe_blocked",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -587,7 +558,6 @@ pub struct NewBlameResult {
     pub old_version: Option<String>,
     pub new_version: Option<String>,
     pub reasons: Vec<BlameReason>,
-    pub rollback_status: Option<RollbackStatus>,
     pub computed_at: String,
 }
 
@@ -1571,8 +1541,8 @@ impl LedgerDb {
                 r#"
                 INSERT INTO blame_results (
                     boot_snapshot_id, transaction_id, package_name, score, confidence,
-                    old_version, new_version, reasons_json, rollback_status, computed_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                    old_version, new_version, reasons_json, computed_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                 "#,
             )
             .map_err(|e| NadiError::from_sqlite(&self.path, e))?;
@@ -1587,7 +1557,6 @@ impl LedgerDb {
                 r.old_version,
                 r.new_version,
                 reasons_json,
-                r.rollback_status.map(|s| s.as_str()),
                 r.computed_at,
             ])
             .map_err(|e| NadiError::from_sqlite(&self.path, e))?;

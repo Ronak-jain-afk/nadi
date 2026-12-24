@@ -574,11 +574,6 @@ pub fn parse_local_desc(content: &str) -> Option<LocalPackageMeta> {
     })
 }
 
-/// Strip version constraint operators (`=`, `>=`, `<=`, `>`, `<`) from a dependency spec.
-pub fn strip_dep_name(spec: &str) -> &str {
-    spec.split(['=', '>', '<']).next().unwrap_or(spec).trim()
-}
-
 /// Parse `[options]` section of `/etc/pacman.conf` for `CacheDir`, `IgnorePkg`, and `Architecture`.
 pub fn parse_pacman_conf_str(content: &str) -> PacmanConfig {
     let mut cfg = PacmanConfig::default();
