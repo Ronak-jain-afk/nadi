@@ -1,6 +1,6 @@
 # Maintainer: Ronak Jain <https://github.com/Ronak-jain-afk/nadi>
 pkgname=nadi
-pkgver=0.1.1
+pkgver=0.1.2
 pkgrel=1
 pkgdesc='TTY-first diagnostic and recovery tool for Arch-based rolling-release Linux'
 arch=('x86_64' 'aarch64')
@@ -20,8 +20,8 @@ provides=('nadi')
 options=('!lto')
 install=nadi.install
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-# Replace 'SKIP' with the real checksum by running `updpkgsums` after tagging v0.1.1.
-sha256sums=('a21e4b1f71504c2dbdf8e99ce3fababf098ada5dadce17caf2aa1034fd1dee4d')
+# Replace 'SKIP' with the real checksum by running `updpkgsums` after tagging v0.1.2.
+sha256sums=('SKIP')
 
 prepare() {
   cd "$pkgname-$pkgver"
