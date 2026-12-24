@@ -88,7 +88,7 @@ Note: SQLite is compiled in via `rusqlite` with the `bundled` feature, so Nadi d
 Install the prebuilt Arch package directly with `pacman`:
 
 ```bash
-sudo pacman -U https://github.com/Ronak-jain-afk/nadi/releases/download/v0.1.2/nadi-0.1.2-1-x86_64.pkg.tar.zst
+sudo pacman -U https://github.com/Ronak-jain-afk/nadi/releases/download/v0.1.3/nadi-0.1.3-1-x86_64.pkg.tar.zst
 ```
 
 ### Build the Arch Package from Source
