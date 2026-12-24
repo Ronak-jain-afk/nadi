@@ -19,6 +19,6 @@ pkgbase = nadi
 	provides = nadi
 	options = !lto
 	source = nadi-0.1.2.tar.gz::https://github.com/Ronak-jain-afk/nadi/archive/refs/tags/v0.1.2.tar.gz
-	sha256sums = SKIP
+	sha256sums = 20a8b45005875a65a816a84ddd87fc91c383970cb3f8cb9262b829a482b72fee
 
 pkgname = nadi

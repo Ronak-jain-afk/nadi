@@ -21,7 +21,7 @@ options=('!lto')
 install=nadi.install
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
 # Replace 'SKIP' with the real checksum by running `updpkgsums` after tagging v0.1.2.
-sha256sums=('SKIP')
+sha256sums=('20a8b45005875a65a816a84ddd87fc91c383970cb3f8cb9262b829a482b72fee')
 
 prepare() {
   cd "$pkgname-$pkgver"
