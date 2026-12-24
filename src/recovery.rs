@@ -259,7 +259,7 @@ pub fn plan_package_rollback(
                     tx.transaction.pre_snapshot_id.as_deref(),
                     tx.transaction.snapshot_backend,
                     snapshot_provider,
-                ),
+                )?,
             });
         }
     };
@@ -403,12 +403,13 @@ fn evaluate_rollback_plan(
             }
             for raw_dep in &pkg.depends {
                 let dep = parse_dep_spec(raw_dep);
-                let Some(matching_targets) = matching_target_names(&dep, &providers, &targets)
+                let Some(matching_targets) = matching_target_names(dep.name, &providers, &targets)
                 else {
                     continue;
                 };
-                for target_name in matching_targets {
-                    let target = &targets[&target_name];
+                for entry in matching_targets {
+                    let target_name = entry.owner;
+                    let target = &targets[target_name];
                     if dep.is_soname {
                         let key = (pkg.name.clone(), dep.name.to_string());
                         if warned_sonames.insert(key) {
@@ -420,11 +421,38 @@ fn evaluate_rollback_plan(
                         continue;
                     }
 
+                    if entry.is_alias {
+                        if dep.version.is_none() {
+                            continue;
+                        }
+                        // Local metadata only records the currently installed
+                        // provide version. The old archive's provide version is
+                        // not available, so versioned virtual provides fail closed.
+                        let key = (pkg.name.clone(), raw_dep.clone(), target_name.to_string());
+                        if unresolved_seen.insert(key) {
+                            let local_provide = entry
+                                .provided_version
+                                .map(|v| format!("{}=v", v))
+                                .unwrap_or_else(|| "an unversioned provide".to_string());
+                            unresolved_conflicts.push(UnresolvedConflict {
+                                blocker_package: pkg.name.clone(),
+                                dependency_spec: raw_dep.clone(),
+                                target_package: target_name.to_string(),
+                                target_version: target.target_version.clone(),
+                                detail: format!(
+                                    "installed package '{}' requires versioned provide '{}', locally satisfied by {} from '{}'; the downgraded provide version for target {} {} cannot be verified from local metadata, so rollback is blocked for manual verification",
+                                    pkg.name, raw_dep, local_provide, target_name, target_name, target.target_version
+                                ),
+                            });
+                        }
+                        continue;
+                    }
+
                     let (conflict, approximate) =
                         check_dep_conflict(&dep, &target.target_version, pkg_mgr)?;
                     if approximate {
                         approximate_vercmp = true;
-                        let key = (pkg.name.clone(), raw_dep.clone(), target_name.clone());
+                        let key = (pkg.name.clone(), raw_dep.clone(), target_name.to_string());
                         if warned_approximate.insert(key) {
                             warnings.push(format!(
                                 "APPROXIMATE_VERCMP: compared {} {} against {} {} without /usr/bin/vercmp; verify dependency safety manually",
@@ -457,12 +485,12 @@ fn evaluate_rollback_plan(
                             });
                         }
                     } else {
-                        let key = (pkg.name.clone(), raw_dep.clone(), target_name.clone());
+                        let key = (pkg.name.clone(), raw_dep.clone(), target_name.to_string());
                         if unresolved_seen.insert(key) {
                             unresolved_conflicts.push(UnresolvedConflict {
                                 blocker_package: pkg.name.clone(),
                                 dependency_spec: raw_dep.clone(),
-                                target_package: target_name.clone(),
+                                target_package: target_name.to_string(),
                                 target_version: target.target_version.clone(),
                                 detail: format!(
                                     "installed package '{}' requires '{}', but rollback targets {} {}",
@@ -615,7 +643,7 @@ fn evaluate_rollback_plan(
         tx.transaction.pre_snapshot_id.as_deref(),
         tx.transaction.snapshot_backend,
         snapshot_provider,
-    );
+    )?;
 
     Ok(RollbackPlan {
         status,
@@ -650,34 +678,58 @@ fn expand_preferred_arches(configured: &[String]) -> Vec<String> {
     out
 }
 
-fn build_providers_map(local_pkgs: &[LocalPackageMeta]) -> HashMap<&str, Vec<&str>> {
-    let mut map: HashMap<&str, Vec<&str>> = HashMap::new();
+#[derive(Debug, Clone, Copy)]
+struct ProviderEntry<'a> {
+    owner: &'a str,
+    is_alias: bool,
+    provided_version: Option<&'a str>,
+}
+
+fn build_providers_map<'a>(
+    local_pkgs: &'a [LocalPackageMeta],
+) -> HashMap<&'a str, Vec<ProviderEntry<'a>>> {
+    let mut map: HashMap<&'a str, Vec<ProviderEntry<'a>>> = HashMap::new();
     for pkg in local_pkgs {
-        map.entry(&pkg.name).or_default().push(&pkg.name);
+        map.entry(&pkg.name).or_default().push(ProviderEntry {
+            owner: &pkg.name,
+            is_alias: false,
+            provided_version: None,
+        });
         for prov in &pkg.provides {
-            let p_name = parse_dep_spec(prov).name;
-            if p_name.is_empty() {
+            let spec = parse_dep_spec(prov);
+            if spec.name.is_empty() || spec.name == pkg.name || spec.is_soname {
                 continue;
             }
-            let owners = map.entry(p_name).or_default();
-            if !owners.contains(&pkg.name.as_str()) {
-                owners.push(&pkg.name);
+            let owners = map.entry(spec.name).or_default();
+            if !owners
+                .iter()
+                .any(|e| e.owner == pkg.name.as_str() && e.is_alias)
+            {
+                owners.push(ProviderEntry {
+                    owner: &pkg.name,
+                    is_alias: true,
+                    provided_version: spec.version,
+                });
             }
         }
     }
     map
 }
 
-fn matching_target_names(
-    dep: &DepSpec<'_>,
-    providers: &HashMap<&str, Vec<&str>>,
+fn matching_target_names<'a>(
+    dep_name: &str,
+    providers: &HashMap<&str, Vec<ProviderEntry<'a>>>,
     targets: &HashMap<String, RollbackTarget>,
-) -> Option<Vec<String>> {
-    let owners = providers.get(dep.name)?;
+) -> Option<Vec<ProviderEntry<'a>>> {
+    let owners = providers.get(dep_name)?;
     let mut matched = Vec::new();
-    for owner in owners {
-        if targets.contains_key(*owner) && !matched.iter().any(|m: &String| m == owner) {
-            matched.push((*owner).to_string());
+    for entry in owners {
+        if targets.contains_key(entry.owner)
+            && !matched
+                .iter()
+                .any(|m: &ProviderEntry<'_>| m.owner == entry.owner && m.is_alias == entry.is_alias)
+        {
+            matched.push(*entry);
         }
     }
     if matched.is_empty() {
@@ -711,36 +763,37 @@ fn check_dep_conflict(
     Ok((conflict, comparison.approximate))
 }
 
+fn snapshot_sort_key(s: &SnapshotInfo) -> (u8, u64, &str, &str) {
+    match s.id.parse::<u64>() {
+        Ok(n) => (1, n, s.date.as_str(), s.id.as_str()),
+        Err(_) => (0, 0, s.date.as_str(), s.id.as_str()),
+    }
+}
+
 fn select_provider_snapshot_id(
     pre_snapshot_id: Option<&str>,
     provider: &dyn SnapshotProvider,
-) -> Option<String> {
+) -> Result<Option<String>> {
     if let Some(id) = pre_snapshot_id {
-        return Some(id.to_string());
+        return Ok(Some(id.to_string()));
     }
-    let list = provider.list_snapshots().ok()?;
-    // Do not assume provider ordering. Prefer the numerically newest snapshot
-    // ID; for non-numeric IDs fall back to date then lexicographic ID.
-    list.into_iter()
-        .max_by(|a, b| {
-            let a_num = a.id.parse::<u64>().ok();
-            let b_num = b.id.parse::<u64>().ok();
-            match (a_num, b_num) {
-                (Some(x), Some(y)) => x.cmp(&y),
-                _ => a.date.cmp(&b.date).then_with(|| a.id.cmp(&b.id)),
-            }
-        })
-        .map(|s| s.id)
+    let list = provider.list_snapshots()?;
+    // Do not assume provider ordering. Prefer the numerically newest numeric
+    // ID; non-numeric IDs (and mixed sets) use a consistent total-order key.
+    Ok(list
+        .into_iter()
+        .max_by(|a, b| snapshot_sort_key(a).cmp(&snapshot_sort_key(b)))
+        .map(|s| s.id))
 }
 
 fn build_snapshot_fallback(
     pre_snapshot_id: Option<&str>,
     recorded_backend: Option<SnapshotBackend>,
     provider: Option<&dyn SnapshotProvider>,
-) -> Option<SnapshotFallback> {
+) -> Result<Option<SnapshotFallback>> {
     if let Some(prov) = provider {
         let backend = prov.backend_name();
-        let snap_id = select_provider_snapshot_id(pre_snapshot_id, prov);
+        let snap_id = select_provider_snapshot_id(pre_snapshot_id, prov)?;
         let note = match backend {
             SnapshotBackend::Snapper => {
                 if snap_id.is_some() {
@@ -763,16 +816,16 @@ fn build_snapshot_fallback(
             Some(id) => prov.rollback_command(id),
             None => Vec::new(),
         };
-        return Some(SnapshotFallback {
+        return Ok(Some(SnapshotFallback {
             backend,
             snapshot_id: snap_id,
             command,
             note,
-        });
+        }));
     }
 
     if let (Some(SnapshotBackend::Snapper), Some(pre)) = (recorded_backend, pre_snapshot_id) {
-        return Some(SnapshotFallback {
+        return Ok(Some(SnapshotFallback {
             backend: SnapshotBackend::Snapper,
             snapshot_id: Some(pre.to_string()),
             command: vec![
@@ -785,10 +838,10 @@ fn build_snapshot_fallback(
             ],
             note: "Snapper pre-snapshot recorded in ledger; run 'nadi sync-log' after restore."
                 .to_string(),
-        });
+        }));
     }
 
-    None
+    Ok(None)
 }
 
 /// Return the rollback commands that `--apply` must execute, in deterministic order.

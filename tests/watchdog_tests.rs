@@ -336,7 +336,9 @@ fn corrupt_persisted_json_returns_db_error_instead_of_empty_data() {
     db.execute_raw(
         r#"
         INSERT INTO boot_snapshots (id, boot_id, recorded_at, kernel_version, failed_system_units_json, failed_user_units_json, health_status, baseline_source)
-        VALUES (7, 'boot-corrupt', '2026-12-24T00:00:00Z', '6.18.1', '{not-json', '[]', 'degraded', 'none');
+        VALUES
+          (7, 'boot-corrupt', '2026-12-24T00:00:00Z', '6.18.1', '{not-json', '[]', 'degraded', 'none'),
+          (8, 'boot-corrupt-user', '2026-12-24T00:00:00Z', '6.18.1', '[]', '{bad-user', 'degraded', 'none');
         INSERT INTO blame_results (boot_snapshot_id, transaction_id, package_name, score, confidence, old_version, new_version, reasons_json, rollback_status, computed_at)
         VALUES (7, NULL, 'mesa', 42, 'high', '1.0-1', '1.0-2', '[broken', NULL, '2026-12-24T00:00:01Z');
         "#,
@@ -348,6 +350,15 @@ fn corrupt_persisted_json_returns_db_error_instead_of_empty_data() {
         snap_err,
         Err(nadi::error::NadiError::Database { .. })
     ));
+    let user_err = db.get_boot_snapshot_by_boot_id("boot-corrupt-user");
+    assert!(matches!(
+        user_err,
+        Err(nadi::error::NadiError::Database { .. })
+    ));
+    assert!(user_err
+        .unwrap_err()
+        .to_string()
+        .contains("failed_user_units_json"));
 
     let blame_err = db.get_blame_results(7);
     assert!(matches!(

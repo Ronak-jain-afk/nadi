@@ -19,7 +19,7 @@ use crate::llm::{self, ExplainOutcome, HttpLlmClient, LlmConfig};
 use crate::recorder;
 use crate::recovery::{self, RollbackPlan, SafetyStatus};
 use crate::sys::{RealPackageManager, RealSystemProbe};
-use crate::traits::SnapshotBackend;
+use crate::traits::{PackageManager, SnapshotBackend, SystemProbe};
 use crate::tui;
 use crate::watchdog;
 
@@ -443,35 +443,64 @@ fn handle_watchdog(db_path: &Path, action: WatchdogAction) -> Result<()> {
             let db = LedgerDb::open_read_write(db_path)?;
             let probe = RealSystemProbe::new();
             let pkg_mgr = RealPackageManager::default();
-            let report = watchdog::run_check(&db, &probe, &pkg_mgr, Timestamp::now())?;
-
-            if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
-            } else if report.health_status == HealthStatus::Regressed {
-                eprintln!(
-                    "Nadi detected boot regression [REGRESSED]: {} new error(s), {} new failed unit(s) (baseline={}). Run 'nadi blame' to inspect.",
-                    report.new_error_count,
-                    report.new_failed_unit_count,
-                    report.baseline_source.as_str()
-                );
-            } else if !quiet {
-                println!(
-                    "Watchdog [{}]: boot={} kernel={} errors={} (new={}) failed_sys={} failed_user={} baseline={}",
-                    health_tag(report.health_status),
-                    short_id(&report.boot_id),
-                    report.kernel_version,
-                    report.total_error_count,
-                    report.new_error_count,
-                    report.failed_system_unit_count,
-                    report.failed_user_unit_count,
-                    report.baseline_source.as_str()
-                );
-            }
-            // Always exit 0 even when degraded/regressed so nadi-watchdog.service
-            // never pollutes `systemctl --failed`.
-            Ok(())
+            run_watchdog_check(&db, &probe, &pkg_mgr, quiet, json, Timestamp::now())
         }
     }
+}
+
+fn run_watchdog_check(
+    db: &LedgerDb,
+    probe: &dyn SystemProbe,
+    pkg_mgr: &dyn PackageManager,
+    quiet: bool,
+    json: bool,
+    now: Timestamp,
+) -> Result<()> {
+    let report = match watchdog::run_check(db, probe, pkg_mgr, now) {
+        Ok(report) => report,
+        Err(err) => {
+            // The watchdog oneshot service must never enter failed state because
+            // of a transient probe/journal error. Surface the error and skip
+            // persisting a misleading snapshot.
+            eprintln!("Nadi watchdog check skipped due to probe error: {err}");
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "status": "probe_error",
+                        "error": err.to_string(),
+                    })
+                );
+            }
+            return Ok(());
+        }
+    };
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else if report.health_status == HealthStatus::Regressed {
+        eprintln!(
+            "Nadi detected boot regression [REGRESSED]: {} new error(s), {} new failed unit(s) (baseline={}). Run 'nadi blame' to inspect.",
+            report.new_error_count,
+            report.new_failed_unit_count,
+            report.baseline_source.as_str()
+        );
+    } else if !quiet {
+        println!(
+            "Watchdog [{}]: boot={} kernel={} errors={} (new={}) failed_sys={} failed_user={} baseline={}",
+            health_tag(report.health_status),
+            short_id(&report.boot_id),
+            report.kernel_version,
+            report.total_error_count,
+            report.new_error_count,
+            report.failed_system_unit_count,
+            report.failed_user_unit_count,
+            report.baseline_source.as_str()
+        );
+    }
+    // Always exit 0 even when degraded/regressed or probe errors occur so
+    // nadi-watchdog.service never pollutes `systemctl --failed`.
+    Ok(())
 }
 
 fn handle_status(db_path: &Path, json: bool) -> Result<()> {
@@ -802,11 +831,15 @@ fn execute_resolved_command(cmd: &[String]) -> Result<Command> {
     let mut command = crate::sys::sanitized_command(resolved_first);
     let mut args = cmd[1..].to_vec();
     if first == "sudo" {
-        if let Some(second) = args.first_mut() {
-            if let Some(resolved) = allowlisted_binary(second) {
-                *second = resolved.to_string();
-            }
-        }
+        let Some(target) = args.first_mut() else {
+            anyhow::bail!("refusing to execute sudo without an allowlisted target executable");
+        };
+        let Some(resolved) = allowlisted_binary(target) else {
+            anyhow::bail!(
+                "refusing to execute sudo with non-allowlisted target executable '{target}'"
+            );
+        };
+        *target = resolved.to_string();
     }
     command.args(args);
     Ok(command)
@@ -1267,7 +1300,68 @@ fn short_id(id: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::short_id;
+    use super::{execute_resolved_command, run_watchdog_check, short_id};
+    use crate::db::LedgerDb;
+    use crate::error::{NadiError, Result as NadiResult};
+    use crate::traits::{
+        CachedArchive, FailedUnit, LocalPackageMeta, PackageManager, PacmanConfig, SystemProbe,
+    };
+    use jiff::Timestamp;
+    use std::path::{Path, PathBuf};
+    use tempfile::TempDir;
+
+    struct FailingProbe;
+
+    impl SystemProbe for FailingProbe {
+        fn boot_id(&self) -> NadiResult<String> {
+            Ok("boot-test".into())
+        }
+        fn kernel_version(&self) -> NadiResult<String> {
+            Ok("6.18.1".into())
+        }
+        fn journal_errors(
+            &self,
+            _boot_selector: &str,
+            _min_priority: u8,
+        ) -> NadiResult<Vec<crate::traits::JournalEntry>> {
+            Ok(Vec::new())
+        }
+        fn failed_system_units(&self) -> NadiResult<Vec<FailedUnit>> {
+            Err(NadiError::Config("systemctl probe failed".into()))
+        }
+        fn failed_user_units(&self, _uid: Option<u32>) -> NadiResult<Vec<FailedUnit>> {
+            Ok(Vec::new())
+        }
+        fn root_fstype(&self) -> NadiResult<String> {
+            Ok("btrfs".into())
+        }
+    }
+
+    struct NoopPkgMgr;
+
+    impl PackageManager for NoopPkgMgr {
+        fn parse_pacman_conf(&self) -> NadiResult<PacmanConfig> {
+            Ok(PacmanConfig::default())
+        }
+        fn query_owner(&self, _path: &Path) -> NadiResult<Option<String>> {
+            Ok(None)
+        }
+        fn unit_fragment_path(&self, _unit: &str, _is_user: bool) -> NadiResult<Option<PathBuf>> {
+            Ok(None)
+        }
+        fn local_packages(&self) -> NadiResult<Vec<LocalPackageMeta>> {
+            Ok(Vec::new())
+        }
+        fn reverse_deps(&self, _pkg: &str, _depth: usize) -> NadiResult<Vec<String>> {
+            Ok(Vec::new())
+        }
+        fn vercmp(&self, _a: &str, _b: &str) -> NadiResult<std::cmp::Ordering> {
+            Ok(std::cmp::Ordering::Equal)
+        }
+        fn scan_cache(&self, _cache_dirs: &[PathBuf]) -> NadiResult<Vec<CachedArchive>> {
+            Ok(Vec::new())
+        }
+    }
 
     #[test]
     fn short_id_truncates_on_char_boundaries() {
@@ -1276,5 +1370,54 @@ mod tests {
         assert_eq!(short_id("short"), "short");
         assert_eq!(short_id("启动-🚀"), "启动-🚀");
         assert_eq!(short_id("🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀🚀").chars().count(), 12);
+    }
+
+    #[test]
+    fn execute_resolved_command_enforces_allowlist_for_direct_and_sudo_targets() {
+        let err = execute_resolved_command(&["rm".into(), "-rf".into()]).unwrap_err();
+        assert!(err.to_string().contains("non-allowlisted binary 'rm'"));
+
+        let err = execute_resolved_command(&["sudo".into(), "sh".into(), "-c".into(), "id".into()])
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("non-allowlisted target executable 'sh'"));
+
+        let err = execute_resolved_command(&["sudo".into()]).unwrap_err();
+        assert!(err.to_string().contains("without an allowlisted target"));
+
+        let cmd = execute_resolved_command(&[
+            "sudo".into(),
+            "pacman".into(),
+            "-U".into(),
+            "/tmp/pkg.pkg.tar.zst".into(),
+        ])
+        .unwrap();
+        assert_eq!(cmd.get_program(), "/usr/bin/sudo");
+        let args: Vec<_> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args, vec!["/usr/bin/pacman", "-U", "/tmp/pkg.pkg.tar.zst"]);
+    }
+
+    #[test]
+    fn watchdog_probe_error_logs_and_still_returns_ok_without_persisting() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("watchdog.db");
+        {
+            let db = LedgerDb::open_read_write(&db_path).unwrap();
+            let result = run_watchdog_check(
+                &db,
+                &FailingProbe,
+                &NoopPkgMgr,
+                false,
+                false,
+                Timestamp::now(),
+            );
+            assert!(result.is_ok(), "watchdog must exit 0 on probe errors");
+        }
+        let db = LedgerDb::open_read_only(&db_path).unwrap();
+        assert!(db.latest_boot_snapshot().unwrap().is_none());
     }
 }

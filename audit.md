@@ -142,7 +142,7 @@
 - **Impact:** Permission denied, missing D-Bus, malformed tool output, or a broken systemd/journal can look exactly like "no errors" or "no failed units", producing a false `Healthy` status. This is a diagnostic false-negative risk, especially in recovery scenarios.
 - **Fix:** Distinguish "not present/not configured" from "execution failed/permission denied". At minimum emit warnings/status fields in reports and avoid marking a boot healthy when data collection failed.
 - **Status:** **FIXED** (2026-12-24).
-- **Fix applied:** `RealSystemProbe` and `RealPackageManager` now propagate non-zero exits, spawn failures, and malformed JSON output (`try_parse_journal_jsonl`, `try_parse_failed_units_json`) instead of returning empty data; only expected absences (missing prior boot journals, unit not found, unavailable user D-Bus manager, absent `pacman` owner) degrade to empty/`None`. Downstream `correlator::run_blame`/`score_candidates` now propagate probe errors rather than swallowing them. Verified with `cargo fmt --check`, `cargo test`, and `cargo clippy --all-targets -- -D warnings`.
+- **Fix applied:** `RealSystemProbe` and `RealPackageManager` now propagate non-zero exits, spawn failures, and malformed JSON output (`try_parse_journal_jsonl`, `try_parse_failed_units_json`) instead of returning empty data; only expected absences (missing prior boot journals, unit not found, unavailable user D-Bus manager, absent `pacman` owner at exit code 1) degrade to empty/`None`. `systemctl --user` queries forward only a minimal allowlisted user-session environment (`XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`, `HOME`, `USER`, `LOGNAME`) so `env_clear()` does not silently break user-unit checks. Downstream `correlator::run_blame`/`score_candidates` now propagate probe errors rather than swallowing them; the watchdog CLI catches probe errors at the oneshot service boundary, logs a warning, skips persisting a misleading snapshot, and still exits `0` per the documented service contract. Added strict-parser, environment-sanitization, exit-code-classification, and watchdog-error tests in `src/sys.rs` and `src/cli.rs`. Verified with `cargo fmt --check`, `cargo test`, and `cargo clippy --all-targets -- -D warnings`.
 
 ### R2. External binaries are resolved from `PATH` in root contexts — **FIXED**
 - **File:** `src/sys.rs:49,62,90,108,191,208,238`; `src/recovery.rs:1012-1063`
@@ -150,7 +150,7 @@
 - **Impact:** Local privilege escalation if an attacker can influence `PATH` or write to an early `PATH` directory.
 - **Fix:** Resolve fixed system binaries via absolute paths (`/usr/bin/...`) or validate paths. Keep environment sanitized when spawning children.
 - **Status:** **FIXED** (2026-12-24).
-- **Fix applied:** Added `sys::sanitized_command`, which clears the child environment and sets a fixed safe `PATH`/`LC_ALL`, and routed all `uname`, `journalctl`, `systemctl`, `pacman`, `vercmp`, `snapper`, and `timeshift` invocations through absolute `/usr/bin/...` paths. Rollback `--apply` command execution now resolves allowlisted binaries (`sudo`, `pacman`, `snapper`, `timeshift`) to absolute paths and rejects non-allowlisted executables. Verified with `cargo fmt --check`, `cargo test`, and `cargo clippy --all-targets -- -D warnings`.
+- **Fix applied:** Added `sys::sanitized_command`, which clears the child environment and sets a fixed safe `PATH`/`LC_ALL`, and routed all `uname`, `journalctl`, `systemctl`, `pacman`, `vercmp`, `snapper`, and `timeshift` invocations through absolute `/usr/bin/...` paths. Rollback `--apply` command execution now resolves allowlisted binaries (`sudo`, `pacman`, `snapper`, `timeshift`) to absolute paths, rejects non-allowlisted direct executables, and validates/resolves the target executable after `sudo` instead of allowing arbitrary second arguments. Added allowlist/argument-resolution tests in `src/cli.rs`. Verified with `cargo fmt --check`, `cargo test`, and `cargo clippy --all-targets -- -D warnings`.
 
 ### R3. Shell-quoting preview is incomplete and unsafe for copy-paste — **FIXED**
 - **File:** `src/recovery.rs:708-718`
@@ -195,7 +195,7 @@
 - **Impact:** User may copy an invalid command, or restore an unexpectedly chosen snapshot if provider ordering changes.
 - **Fix:** Only emit a fallback command when a concrete snapshot ID is known; otherwise show guidance to list snapshots manually.
 - **Status:** **FIXED** (2026-12-24).
-- **Fix applied:** Added deterministic `select_provider_snapshot_id` (prefers the recorded pre-snapshot ID, otherwise selects the numerically newest numeric ID or latest date/ID without assuming provider ordering) and changed `build_snapshot_fallback` to leave `command` empty when no concrete snapshot ID is recorded, with guidance to run `nadi snapshots` / manual restore. CLI and TUI previews only print the restore command when non-empty. Added tests for missing-ID guidance and order-independent snapshot selection in `tests/recovery_tests.rs`. Verified with `cargo fmt --check`, `cargo test`, and `cargo clippy --all-targets -- -D warnings`.
+- **Fix applied:** Added deterministic `select_provider_snapshot_id` (prefers the recorded pre-snapshot ID, otherwise selects via a total-order key: numeric IDs first by numeric value, non-numeric IDs by date then ID) and changed `build_snapshot_fallback` to return `Result` so snapshot listing failures propagate instead of being reported as an unknown ID. The fallback leaves `command` empty when no concrete snapshot ID is recorded, with guidance to run `nadi snapshots` / manual restore; CLI and TUI previews only print restore commands when non-empty. Added tests for missing-ID guidance, listing-failure propagation, mixed numeric/non-numeric IDs, and order-independent snapshot selection in `tests/recovery_tests.rs`. Verified with `cargo fmt --check`, `cargo test`, and `cargo clippy --all-targets -- -D warnings`.
 
 ### R8. TUI `e` key blocks the UI on network I/O — **FIXED**
 - **File:** `src/tui/mod.rs:191-210`
@@ -221,7 +221,7 @@
 - **Impact:** Misleading UX; user may believe a pin/rollback was applied.
 - **Fix:** Either make `y` explicitly unavailable in the TUI modal (e.g., "Press Esc to close; execute via CLI"), or implement a clearly scoped apply flow. Remove dead modal branch.
 - **Status:** **FIXED** (2026-12-24).
-- **Fix applied:** Removed the unused `ConfirmAction::Rollback` variant and its modal branch, and reframed the remaining pin modal as a preview-only box (`Preview (CLI apply only)`) instructing users to run `sudo nadi pin <pkg> --apply`. Pressing `y`/`Y` now explicitly states the TUI is preview-only and applies nothing; `Esc`/`n`/`q` close the preview. Updated README TUI safety notes and modal/preview tests in `tests/recovery_tests.rs`. Verified with `cargo fmt --check`, `cargo test`, and `cargo clippy --all-targets -- -D warnings`.
+- **Fix applied:** Removed the unused `ConfirmAction` enum and preview modal entirely (both rollback and pin variants were unreachable because the TUI always opens the ledger read-only). Pressing `p` now renders the dry-run IgnorePkg diff and sets a notice instructing users to run `sudo nadi pin <pkg> --apply` from the CLI; pressing `y`/`Y` explicitly reports that the TUI is preview-only and applies nothing. Updated README TUI safety notes and production `p`/`y` key-handler tests in `tests/recovery_tests.rs`. Verified with `cargo fmt --check`, `cargo test`, and `cargo clippy --all-targets -- -D warnings`.
 
 ### R11. `check_dep_conflict` and `parse_dep_spec` edge cases — **FIXED**
 - **File:** `src/recovery.rs:78-104`, `619-645`
@@ -229,15 +229,17 @@
 - **Impact:** Missed or false dependency conflicts for unusual package metadata.
 - **Fix:** Tighten soname detection to versioned `.so` patterns (`name.ends_with(".so")` or `.so.N`), add fixture tests for all operators, versioned provides/replaces, and Arch epoch/version formats.
 - **Status:** **FIXED** (2026-12-24).
-- **Fix applied:** Replaced `name.contains(".so")` with `is_soname_name`, accepting only `.so` or `.so.<numeric segments>` names with a non-empty library base. `parse_dep_spec` now locates the first comparison operator and trims the version at whitespace or the next operator, handling `=`, `>=`, `<=`, `>`, `<`, bare names, epochs, and multi-constraint strings without misclassifying unrelated names. `build_providers_map` trims/deduplicates versioned provides and skips empty names; `correlator.rs` and `sys.rs` now use `parse_dep_spec` instead of `strip_dep_name`. Added parser/operator/versioned-provides/desc-fixture tests in `tests/recovery_tests.rs`. Verified with `cargo fmt --check`, `cargo test`, and `cargo clippy --all-targets -- -D warnings`.
+- **Fix applied:** Replaced `name.contains(".so")` with `is_soname_name`, accepting only `.so` or `.so.<numeric segments>` names with a non-empty library base. `parse_dep_spec` now locates the first comparison operator and trims the version at whitespace or the next operator, handling `=`, `>=`, `<=`, `>`, `<`, bare names, epochs, and multi-constraint strings without misclassifying unrelated names. `build_providers_map` now retains provider entries with their recorded provide versions, skips soname/empty/self aliases, and `correlator.rs`/`sys.rs` now use `parse_dep_spec` instead of `strip_dep_name`. Versioned alias provides fail closed into an unresolved conflict because the downgraded archive's provide version is not available in local metadata; unversioned alias dependencies remain unaffected, and own-name dependencies still compare against the target version. Added parser/operator/versioned-provides/fail-closed/unversioned-dependency/desc-fixture tests in `tests/recovery_tests.rs`. Verified with `cargo fmt --check`, `cargo test`, and `cargo clippy --all-targets -- -D warnings`.
 
 ---
 
 ## 3. Dead Code and Unused Surface
 
-### D1. `ConfirmAction::Rollback` is never constructed
+### D1. `ConfirmAction::Rollback` is never constructed — **FIXED**
 - **Files:** `src/tui/state.rs:37-41`, `src/tui/mod.rs:123-125`
 - **Finding:** Only `ConfirmAction::Pin` is created (`src/tui/mod.rs:314`). The `Rollback` variant and its modal text are dead branches.
+- **Status:** **FIXED** (2026-12-24).
+- **Fix applied:** Removed the entire unused confirmation-modal surface (`ConfirmAction`, `confirm_modal`, `render_confirm_modal`) as part of R10; the TUI is now consistently preview-only with CLI apply guidance and tests covering the real `p`/`y` key path.
 
 ### D2. `AppState.db_path` is stored but never read
 - **File:** `src/tui/state.rs:45-46`, construction at `71-85`

@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use jiff::Timestamp;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Constraint, Layout};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Tabs, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Tabs, Wrap};
 use ratatui::Frame;
 
 use crate::config::DEFAULT_PACMAN_CONF;
@@ -20,7 +20,7 @@ use crate::db::LedgerDb;
 use crate::error::Result;
 use crate::recovery;
 use crate::sys::{RealPackageManager, RealSystemProbe};
-use crate::tui::state::{AppState, ConfirmAction, Tab};
+use crate::tui::state::{AppState, Tab};
 
 /// Launch the interactive TTY-first TUI using `ratatui::run(...)` so terminal
 /// raw mode and alternate screen are always cleanly restored on exit or panic.
@@ -105,57 +105,9 @@ pub fn render_app(frame: &mut Frame, state: &AppState) {
         .style(Style::default().fg(Color::Yellow))
         .wrap(Wrap { trim: true });
     frame.render_widget(footer, chunks[2]);
-
-    if let Some(ref modal) = state.confirm_modal {
-        render_confirm_modal(frame, area, modal);
-    }
-}
-
-fn render_confirm_modal(frame: &mut Frame, area: Rect, modal: &ConfirmAction) {
-    let width = area.width.saturating_sub(8).min(64);
-    let height = 7u16.min(area.height.saturating_sub(4));
-    let x = area.x + (area.width.saturating_sub(width)) / 2;
-    let y = area.y + (area.height.saturating_sub(height)) / 2;
-    let rect = Rect::new(x, y, width, height);
-
-    let body = match modal {
-        ConfirmAction::Pin { package_name } => format!(
-            "Preview only for '{package_name}': no changes applied.\nExecute from the CLI with 'sudo nadi pin {package_name} --apply'.\nPress Esc to close; 'y' does not apply changes here."
-        ),
-    };
-
-    frame.render_widget(Clear, rect);
-    let widget = Paragraph::new(body)
-        .style(Style::default().fg(Color::White))
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Plain)
-                .border_style(Style::default().fg(Color::Yellow))
-                .title(" Preview (CLI apply only) "),
-        )
-        .wrap(Wrap { trim: true });
-    frame.render_widget(widget, rect);
 }
 
 pub fn handle_key(state: &mut AppState, code: KeyCode, pkg_mgr: &RealPackageManager) {
-    if state.confirm_modal.is_some() {
-        match code {
-            KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
-                state.confirm_modal = None;
-                state.set_notice("Closed preview. No changes applied.");
-            }
-            KeyCode::Char('y') | KeyCode::Char('Y') => {
-                state.confirm_modal = None;
-                state.set_notice(
-                    "TUI is preview-only: 'y' does not apply changes. Run the shown command with 'sudo nadi ... --apply' in the CLI.",
-                );
-            }
-            _ => {}
-        }
-        return;
-    }
-
     match code {
         KeyCode::Char('q') => state.should_quit = true,
         KeyCode::Char('1') => state.tab = Tab::History,
@@ -187,6 +139,11 @@ pub fn handle_key(state: &mut AppState, code: KeyCode, pkg_mgr: &RealPackageMana
         KeyCode::Char('e') => {
             state.set_notice(
                 "TUI stays offline: run 'nadi blame --explain' in the terminal for an optional local LLM explanation.",
+            );
+        }
+        KeyCode::Char('y') | KeyCode::Char('Y') => {
+            state.set_notice(
+                "TUI is preview-only: 'y' does not apply changes. Run the CLI command with 'sudo nadi ... --apply'.",
             );
         }
         _ => {}
@@ -278,13 +235,9 @@ fn preview_pin_for_selection(state: &mut AppState) {
         Ok(edit) => {
             state.ignore_pkg_preview = Some(edit);
             state.tab = Tab::Rollback;
-            if state.read_only_ledger {
-                state.set_notice(format!(
-                    "Dry-run IgnorePkg diff for '{pkg}'. Permission denied: re-run with sudo to apply."
-                ));
-            } else {
-                state.confirm_modal = Some(ConfirmAction::Pin { package_name: pkg });
-            }
+            state.set_notice(format!(
+                "Dry-run IgnorePkg diff for '{pkg}': no changes applied. Run 'sudo nadi pin {pkg} --apply' from the CLI to apply."
+            ));
         }
         Err(e) => {
             state.set_notice(format!("IgnorePkg preview failed: {e}"));

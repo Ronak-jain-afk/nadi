@@ -192,7 +192,7 @@ Global option:
 
 | Command | Description |
 | :--- | :--- |
-| `nadi watchdog check [--quiet] [--json]` | Records a boot health snapshot and diffs normalized errors against the baseline. Always exits `0` so `nadi-watchdog.service` never pollutes `systemctl --failed`. |
+| `nadi watchdog check [--quiet] [--json]` | Records a boot health snapshot and diffs normalized errors against the baseline. Probe failures are logged, skip snapshot persistence, and still exit `0` so `nadi-watchdog.service` never pollutes `systemctl --failed`. |
 | `nadi status [--json]` | Prints concise boot health, latest transaction, active pins, and suspect count (read-only). |
 | `nadi blame [--boot <ID>] [--all] [--explain] [--llm-url <URL>] [--llm-model <NAME>] [--json]` | Runs deterministic blame correlation. `--all` includes packages without direct signal matches or below the default score threshold. `--explain` requests an optional local LLM summary. |
 | `nadi noise list [--muted] [--json]` | Lists normalized journal error fingerprints, occurrence counts, and baseline/mute flags. |
@@ -230,9 +230,10 @@ Running `nadi` on an interactive terminal opens a three-tab TUI built with `rata
 | `p` | Preview an `[options] IgnorePkg` pin diff for the selected package |
 | `m` | Mute notice (shows permission notice when ledger is read-only) |
 | `e` | Show CLI instructions for an optional local LLM explanation (`nadi blame --explain`); the TUI never performs blocking HTTP |
+| `y` | Explicitly preview-only: reports that no changes were applied and directs to the CLI (`--apply`) |
 | `q` | Quit and cleanly restore terminal state |
 
-The TUI always opens the ledger strictly read-only and never executes mutating commands directly. Preview modals are informational only (`y` does not apply changes); when write access is required (muting or applying pins/rollbacks), the TUI directs you to run the explicit CLI command with `sudo`.
+The TUI always opens the ledger strictly read-only and never executes mutating commands directly. There is no apply/confirmation modal: rollback and pin previews only direct you to run the explicit CLI command with `sudo`.
 
 ## Raw TTY Emergency Recovery
 
@@ -327,7 +328,8 @@ By default, `nadi blame` excludes candidates scoring below `15` and candidates w
 - Reads `CacheDir` and `Architecture` from `/etc/pacman.conf` `[options]`.
 - Parses archive filenames right-to-left to preserve epochs (`1:1.6.11-1`), hyphens (`alsa-card-profiles`), and multi-arch suffixes (`x86_64_v3`, `x86_64`, `any`).
 - Checks companion `.sig` files and emits warnings when signatures are absent.
-- Evaluates exact (`=`), minimum (`>=`), upper-bound (`<=`, `<`, `>`), and soname (`.so`) constraints across installed packages in `/var/lib/pacman/local/*/desc`.
+- Evaluates exact (`=`), minimum (`>=`), upper-bound (`<=`, `<`, `>`), and soname (`.so`) constraints across installed packages in `/var/lib/pacman/local/*/desc`, including versioned `provides` metadata.
+- Versioned virtual-provide dependencies on a rollback target are checked conservatively: because the old archive's provide version is not available from local metadata, the rollback is blocked for manual verification instead of assuming the installed provide version still applies.
 - Expands exact sibling pins from the same transaction into a single atomic `sudo pacman -U <archives...>` invocation.
 
 ### Section-Aware `IgnorePkg` Editing
@@ -337,12 +339,13 @@ When running `nadi pin` or `nadi unpin`:
 - Parses only the `[options]` section of `pacman.conf` (stops at the next `[section]` header and never appends at EOF under a repo section).
 - Refuses to edit if no `[options]` section exists.
 - Merges and deduplicates multiple active `IgnorePkg = ...` lines while preserving existing user-defined pins.
-- On `--apply` and `[y/N]` confirmation, writes `<file>.nadi.bak`, writes a temporary file in the same directory with mode `0644`, syncs it to disk, and atomically renames it into place.
+- On `--apply` and `[y/N]` confirmation, preserves the original file mode, creates a backup at `<file>.nadi.bak` (rotating to timestamped `<file>.nadi.bak.<epoch>.<n>` names if a backup already exists), writes an exclusive `O_NOFOLLOW` temporary file in the same directory, `fsync`s the file and parent directory, and atomically renames it into place.
 
 ### Snapshot Providers
 
-- **Snapper:** Detected when `snapper` is on `PATH` and `/etc/snapper/configs/root` exists. Runs `snapper --jsonout --iso` and automatically retries with `--no-dbus` in raw TTY or chroot environments. Correlates transaction `pre_snapshot_id` values directly.
-- **Timeshift:** Detected when `timeshift` is on `PATH` and `/etc/timeshift/timeshift.json` is configured for Btrfs mode.
+- **Snapper:** Detected when `/usr/bin/snapper` exists and `/etc/snapper/configs/root` is present. Runs `/usr/bin/snapper --jsonout --iso` in a sanitized environment and automatically retries with `--no-dbus` in raw TTY or chroot environments. Correlates transaction `pre_snapshot_id` values directly.
+- **Timeshift:** Detected when `/usr/bin/timeshift` exists and `/etc/timeshift/timeshift.json` is configured for Btrfs mode.
+- Providers are invoked by absolute path rather than via `PATH`. Snapshot fallback commands are emitted only for a concrete recorded or deterministically selected snapshot ID; listing failures are surfaced instead of being treated as an unknown ID.
 - If neither tool is installed or configured, Nadi reports that no snapshot provider was detected and exits cleanly.
 
 ## Optional Local LLM Integration
