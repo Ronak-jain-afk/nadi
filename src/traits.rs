@@ -108,6 +108,13 @@ pub trait SystemProbe {
     fn root_fstype(&self) -> Result<String>;
 }
 
+/// Result of a version comparison, including whether a best-effort fallback was used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VersionOrdering {
+    pub ordering: Ordering,
+    pub approximate: bool,
+}
+
 /// Read-only package manager abstraction (mocked in tests).
 #[allow(dead_code)]
 pub trait PackageManager {
@@ -117,6 +124,12 @@ pub trait PackageManager {
     fn local_packages(&self) -> Result<Vec<LocalPackageMeta>>;
     fn reverse_deps(&self, pkg: &str, depth: usize) -> Result<Vec<String>>;
     fn vercmp(&self, a: &str, b: &str) -> Result<Ordering>;
+    fn vercmp_with_source(&self, a: &str, b: &str) -> Result<VersionOrdering> {
+        Ok(VersionOrdering {
+            ordering: self.vercmp(a, b)?,
+            approximate: false,
+        })
+    }
     fn scan_cache(&self, cache_dirs: &[PathBuf]) -> Result<Vec<CachedArchive>>;
 }
 

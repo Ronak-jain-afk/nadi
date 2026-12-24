@@ -81,7 +81,9 @@ pub fn render(frame: &mut Frame, area: Rect, state: &AppState) {
         if let Some(ref snap) = plan.snapshot_fallback {
             preview_lines.push(String::new());
             preview_lines.push(format!("Snapshot Fallback ({}):", snap.backend.as_str()));
-            preview_lines.push(format!("  {}", format_command(&snap.command)));
+            if !snap.command.is_empty() {
+                preview_lines.push(format!("  {}", format_command(&snap.command)));
+            }
             preview_lines.push(format!("  {}", snap.note));
         }
 

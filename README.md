@@ -147,7 +147,7 @@ sudo install -Dm644 LICENSE /usr/share/licenses/nadi/LICENSE
 
 ## Quick Start
 
-Check system status as an unprivileged user (opens the ledger read-only):
+Check system status as an unprivileged user (opens the ledger read-only when granted access as described in [Permissions and Security Model](#permissions-and-security-model)):
 
 ```bash
 nadi status
@@ -229,10 +229,10 @@ Running `nadi` on an interactive terminal opens a three-tab TUI built with `rata
 | `r` | Load a dry-run rollback preview for the selected suspect or transaction |
 | `p` | Preview an `[options] IgnorePkg` pin diff for the selected package |
 | `m` | Mute notice (shows permission notice when ledger is read-only) |
-| `e` | Request optional local LLM explanation for the current blame report |
+| `e` | Show CLI instructions for an optional local LLM explanation (`nadi blame --explain`); the TUI never performs blocking HTTP |
 | `q` | Quit and cleanly restore terminal state |
 
-The TUI always opens the ledger strictly read-only and never executes mutating commands directly. When write access is required (muting or applying pins/rollbacks), it directs you to run the explicit CLI command with `sudo`.
+The TUI always opens the ledger strictly read-only and never executes mutating commands directly. Preview modals are informational only (`y` does not apply changes); when write access is required (muting or applying pins/rollbacks), the TUI directs you to run the explicit CLI command with `sudo`.
 
 ## Raw TTY Emergency Recovery
 
@@ -372,8 +372,16 @@ Safety and privacy controls:
 
 ## Permissions and Security Model
 
-- **Directory and DB permissions:** `/var/lib/nadi` is maintained at `0755` and `/var/lib/nadi/ledger.db` at `0644`.
-- **SQLite `DELETE` journal mode:** Used instead of `WAL` so unprivileged users can open the ledger strictly read-only without needing write access to create `-wal` or `-shm` files.
+- **Directory and DB permissions (owner-only by default):** Nadi creates new ledger directories as `0700` and `/var/lib/nadi/ledger.db` as `0600`, and strips world-accessible permission bits from an existing ledger file. The ledger stores raw journal excerpts and diagnostic messages that may include hostnames, usernames, paths, or command lines, so it is not world-readable by default.
+- **Non-root read access is opt-in:** To let a trusted local user or group inspect the ledger read-only, grant explicit group access, for example:
+  ```bash
+  sudo chgrp -R nadi /var/lib/nadi
+  sudo chmod 0750 /var/lib/nadi
+  sudo chmod 0640 /var/lib/nadi/ledger.db
+  sudo usermod -aG nadi "$USER"
+  ```
+  Nadi preserves group permission bits and only clears world-accessible bits on subsequent writes. Only grant this access if you accept exposing stored journal excerpts to that group.
+- **SQLite `DELETE` journal mode:** Used instead of `WAL` so permitted read-only users can open the ledger without needing write access to create `-wal` or `-shm` files.
 - **Explicit write probe:** Mutating commands probe write permissions up front and report `Permission denied: <path> is not writable by this user; re-run with sudo.` instead of raw SQLite errors.
 - **Hardened systemd unit:** `nadi-watchdog.service` enables `NoNewPrivileges=yes`, `PrivateTmp=yes`, `ProtectHome=read-only`, `ProtectSystem=strict`, and `ReadWritePaths=/var/lib/nadi`.
 

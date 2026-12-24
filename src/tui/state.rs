@@ -37,7 +37,6 @@ pub enum BlameFocus {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmAction {
-    Rollback { summary: String },
     Pin { package_name: String },
 }
 
@@ -81,7 +80,7 @@ impl AppState {
             tab: Tab::Blame,
             should_quit: false,
             status_message: Some(
-                "1-3/Tab view | j/k move | r rollback | p pin | m mute | e explain | q quit"
+                "1-3/Tab view | j/k move | r rollback | p pin | m mute | e explain (CLI) | q quit"
                     .to_string(),
             ),
             confirm_modal: None,

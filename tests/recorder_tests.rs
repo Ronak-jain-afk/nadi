@@ -275,11 +275,11 @@ fn open_read_only_never_creates_wal_or_shm_and_checks_permissions() {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
             fs::metadata(&db_dir).unwrap().permissions().mode() & 0o777,
-            0o755
+            0o700
         );
         assert_eq!(
             fs::metadata(&db_path).unwrap().permissions().mode() & 0o777,
-            0o644
+            0o600
         );
     }
 

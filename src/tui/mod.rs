@@ -98,10 +98,9 @@ pub fn render_app(frame: &mut Frame, state: &AppState) {
         Tab::Rollback => rollback::render(frame, chunks[1], state),
     }
 
-    let status_text = state
-        .status_message
-        .as_deref()
-        .unwrap_or("1-3/Tab view | j/k move | r rollback | p pin | m mute | e explain | q quit");
+    let status_text = state.status_message.as_deref().unwrap_or(
+        "1-3/Tab view | j/k move | r rollback | p pin | m mute | e explain (CLI) | q quit",
+    );
     let footer = Paragraph::new(status_text)
         .style(Style::default().fg(Color::Yellow))
         .wrap(Wrap { trim: true });
@@ -120,11 +119,8 @@ fn render_confirm_modal(frame: &mut Frame, area: Rect, modal: &ConfirmAction) {
     let rect = Rect::new(x, y, width, height);
 
     let body = match modal {
-        ConfirmAction::Rollback { summary } => format!(
-            "Dry-run preview ready:\n{summary}\n\nRun via CLI with 'sudo nadi rollback --apply' to confirm [y/N].\nPress Esc or n to close."
-        ),
         ConfirmAction::Pin { package_name } => format!(
-            "Pin preview prepared for '{package_name}'.\nRun via CLI with 'sudo nadi pin {package_name} --apply' to confirm [y/N].\nPress Esc or n to close."
+            "Preview only for '{package_name}': no changes applied.\nExecute from the CLI with 'sudo nadi pin {package_name} --apply'.\nPress Esc to close; 'y' does not apply changes here."
         ),
     };
 
@@ -136,23 +132,23 @@ fn render_confirm_modal(frame: &mut Frame, area: Rect, modal: &ConfirmAction) {
                 .borders(Borders::ALL)
                 .border_type(BorderType::Plain)
                 .border_style(Style::default().fg(Color::Yellow))
-                .title(" Confirm [y/N] "),
+                .title(" Preview (CLI apply only) "),
         )
         .wrap(Wrap { trim: true });
     frame.render_widget(widget, rect);
 }
 
-fn handle_key(state: &mut AppState, code: KeyCode, pkg_mgr: &RealPackageManager) {
+pub fn handle_key(state: &mut AppState, code: KeyCode, pkg_mgr: &RealPackageManager) {
     if state.confirm_modal.is_some() {
         match code {
             KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
                 state.confirm_modal = None;
-                state.set_notice("Cancelled (default N). No changes made.");
+                state.set_notice("Closed preview. No changes applied.");
             }
             KeyCode::Char('y') | KeyCode::Char('Y') => {
                 state.confirm_modal = None;
                 state.set_notice(
-                    "Confirmed preview only: execute mutating commands from CLI with 'sudo nadi ... --apply'.",
+                    "TUI is preview-only: 'y' does not apply changes. Run the shown command with 'sudo nadi ... --apply' in the CLI.",
                 );
             }
             _ => {}
@@ -189,33 +185,9 @@ fn handle_key(state: &mut AppState, code: KeyCode, pkg_mgr: &RealPackageManager)
             }
         }
         KeyCode::Char('e') => {
-            #[cfg(not(feature = "llm"))]
-            {
-                state.set_notice(
-                    "Built without optional 'llm' feature; deterministic analysis only.",
-                );
-            }
-            #[cfg(feature = "llm")]
-            {
-                let cfg = crate::llm::LlmConfig::from_env_and_args(None, None);
-                let url = cfg.url.clone();
-                let client = crate::llm::HttpLlmClient::new(cfg);
-                let badge = state.rollback_plan.as_ref().map(|p| p.status.tag());
-                match crate::llm::explain_with_fallback(&client, &url, &state.blame, badge) {
-                    crate::llm::ExplainOutcome::Explanation(text) => {
-                        let first = text
-                            .lines()
-                            .map(str::trim)
-                            .filter(|l| !l.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(" | ");
-                        state.set_notice(format!("LLM: {first}"));
-                    }
-                    crate::llm::ExplainOutcome::Unavailable(notice) => {
-                        state.set_notice(notice);
-                    }
-                }
-            }
+            state.set_notice(
+                "TUI stays offline: run 'nadi blame --explain' in the terminal for an optional local LLM explanation.",
+            );
         }
         _ => {}
     }

@@ -9,7 +9,7 @@ use crate::db::{
     LedgerDb, NewBlameResult, NoiseScope, PackageAction, PackageDeltaRecord, TransactionWithDeltas,
 };
 use crate::error::Result;
-use crate::sys::strip_dep_name;
+use crate::recovery::parse_dep_spec;
 use crate::traits::{FailedUnit, LocalPackageMeta, PackageManager, SystemProbe};
 use crate::watchdog;
 
@@ -350,14 +350,14 @@ pub fn run_blame(
         min_started_sec,
     )?;
 
-    let local_pkgs = pkg_mgr.local_packages().unwrap_or_default();
+    let local_pkgs = pkg_mgr.local_packages()?;
     let all_suspects = score_candidates(
         &window_txs,
         &failed_units,
         &new_errors,
         pkg_mgr,
         &local_pkgs,
-    );
+    )?;
 
     let persisted = if !db.is_read_only() {
         if let Some(bid) = snapshot_id {
@@ -377,7 +377,8 @@ pub fn run_blame(
                     computed_at: computed_at.clone(),
                 })
                 .collect();
-            db.replace_blame_results(bid, &db_rows).is_ok()
+            db.replace_blame_results(bid, &db_rows)?;
+            true
         } else {
             false
         }
@@ -414,9 +415,9 @@ pub fn score_candidates(
     new_errors: &[BootErrorRecord],
     pkg_mgr: &dyn PackageManager,
     local_pkgs: &[LocalPackageMeta],
-) -> Vec<SuspectResult> {
+) -> Result<Vec<SuspectResult>> {
     if window_txs.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
     // Build candidate map keyed by package name (keeping newest delta per package).
@@ -438,24 +439,25 @@ pub fn score_candidates(
 
     let mut owner_cache: HashMap<String, Option<String>> = HashMap::new();
     let resolve_owner =
-        |path: &str, cache: &mut HashMap<String, Option<String>>| -> Option<String> {
+        |path: &str, cache: &mut HashMap<String, Option<String>>| -> Result<Option<String>> {
             if let Some(hit) = cache.get(path) {
-                return hit.clone();
+                return Ok(hit.clone());
             }
-            let owner = pkg_mgr.query_owner(Path::new(path)).ok().flatten();
+            let owner = pkg_mgr.query_owner(Path::new(path))?;
             cache.insert(path.to_string(), owner.clone());
-            owner
+            Ok(owner)
         };
 
     // 1. Failed systemd units -> unit fragment path -> owning package.
     let mut directly_implicated: HashSet<String> = HashSet::new();
     for unit in failed_units {
-        if let Ok(Some(fragment)) = pkg_mgr.unit_fragment_path(&unit.unit, unit.is_user) {
-            if let Some(owner) = resolve_owner(&fragment.to_string_lossy(), &mut owner_cache) {
-                if let Some(state) = candidates.get_mut(&owner) {
-                    state.record_failed_unit(&unit.unit);
-                    directly_implicated.insert(owner);
-                }
+        let Some(fragment) = pkg_mgr.unit_fragment_path(&unit.unit, unit.is_user)? else {
+            continue;
+        };
+        if let Some(owner) = resolve_owner(&fragment.to_string_lossy(), &mut owner_cache)? {
+            if let Some(state) = candidates.get_mut(&owner) {
+                state.record_failed_unit(&unit.unit);
+                directly_implicated.insert(owner);
             }
         }
     }
@@ -465,7 +467,7 @@ pub fn score_candidates(
     for (err, is_module_dump) in new_errors.iter().zip(module_dump_mask) {
         let mut matched_direct = false;
         if let Some(ref exe) = err.exe_path {
-            if let Some(owner) = resolve_owner(exe, &mut owner_cache) {
+            if let Some(owner) = resolve_owner(exe, &mut owner_cache)? {
                 if let Some(state) = candidates.get_mut(&owner) {
                     state.record_direct_exe(exe, &err.fingerprint, err.priority);
                     directly_implicated.insert(owner);
@@ -478,9 +480,9 @@ pub fn score_candidates(
             if let Some(ref unit) = err.unit_name {
                 if matches!(err.scope, NoiseScope::SystemUnit | NoiseScope::UserUnit) {
                     let is_user = err.scope == NoiseScope::UserUnit;
-                    if let Ok(Some(fragment)) = pkg_mgr.unit_fragment_path(unit, is_user) {
+                    if let Some(fragment) = pkg_mgr.unit_fragment_path(unit, is_user)? {
                         if let Some(owner) =
-                            resolve_owner(&fragment.to_string_lossy(), &mut owner_cache)
+                            resolve_owner(&fragment.to_string_lossy(), &mut owner_cache)?
                         {
                             if let Some(state) = candidates.get_mut(&owner) {
                                 state.record_direct_exe(
@@ -526,7 +528,7 @@ pub fn score_candidates(
         providers.entry(&meta.name).or_default().push(&meta.name);
         for prov in &meta.provides {
             providers
-                .entry(strip_dep_name(prov))
+                .entry(parse_dep_spec(prov).name)
                 .or_default()
                 .push(&meta.name);
         }
@@ -542,7 +544,7 @@ pub fn score_candidates(
             continue;
         };
         for dep_spec in &meta.depends {
-            let dep_name = strip_dep_name(dep_spec);
+            let dep_name = parse_dep_spec(dep_spec).name;
             if let Some(owners) = providers.get(dep_name) {
                 for owner in owners {
                     if *owner == pkg.as_str() {
@@ -573,7 +575,7 @@ pub fn score_candidates(
             .then_with(|| b.critical_class.cmp(&a.critical_class))
             .then_with(|| a.package_name.cmp(&b.package_name))
     });
-    results
+    Ok(results)
 }
 
 struct CandidateState {

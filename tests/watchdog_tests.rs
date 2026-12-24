@@ -327,3 +327,98 @@ fn high_priority_non_failure_user_unit_message_is_not_a_failed_unit() {
     assert_eq!(failures.len(), 1);
     assert_eq!(failures[0].unit, "pulseaudio.service");
 }
+
+#[test]
+fn corrupt_persisted_json_returns_db_error_instead_of_empty_data() {
+    let dir = TempDir::new().unwrap();
+    let db = LedgerDb::open_read_write(dir.path().join("corrupt.db")).unwrap();
+
+    db.execute_raw(
+        r#"
+        INSERT INTO boot_snapshots (id, boot_id, recorded_at, kernel_version, failed_system_units_json, failed_user_units_json, health_status, baseline_source)
+        VALUES (7, 'boot-corrupt', '2026-12-24T00:00:00Z', '6.18.1', '{not-json', '[]', 'degraded', 'none');
+        INSERT INTO blame_results (boot_snapshot_id, transaction_id, package_name, score, confidence, old_version, new_version, reasons_json, rollback_status, computed_at)
+        VALUES (7, NULL, 'mesa', 42, 'high', '1.0-1', '1.0-2', '[broken', NULL, '2026-12-24T00:00:01Z');
+        "#,
+    )
+    .unwrap();
+
+    let snap_err = db.get_boot_snapshot_by_boot_id("boot-corrupt");
+    assert!(matches!(
+        snap_err,
+        Err(nadi::error::NadiError::Database { .. })
+    ));
+
+    let blame_err = db.get_blame_results(7);
+    assert!(matches!(
+        blame_err,
+        Err(nadi::error::NadiError::Database { .. })
+    ));
+    let rendered = blame_err.unwrap_err().to_string();
+    assert!(rendered.contains("reasons_json") || rendered.contains("JSON"));
+}
+
+#[test]
+fn existing_world_readable_ledger_permissions_are_hardened_on_open() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("shared").join("ledger.db");
+        {
+            let _ = LedgerDb::open_read_write(&db_path).unwrap();
+        }
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = LedgerDb::open_read_write(&db_path).unwrap();
+        let mode = fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode & 0o007, 0);
+        assert_eq!(mode, 0o640);
+    }
+}
+
+#[test]
+fn noise_mute_validates_hex_and_reports_ambiguity_distinctly() {
+    use nadi::error::NadiError;
+
+    let dir = TempDir::new().unwrap();
+    let db = LedgerDb::open_read_write(dir.path().join("mute.db")).unwrap();
+    db.execute_raw(
+        r#"
+        INSERT INTO noise_fingerprints (fingerprint, scope, min_priority, sample_message, normalized_message, first_boot_id, last_boot_id)
+        VALUES
+          ('abc123', 'syslog', 3, 'a', 'a', 'b1', 'b1'),
+          ('abc456', 'syslog', 3, 'b', 'b', 'b1', 'b1'),
+          ('def789', 'syslog', 3, 'c', 'c', 'b1', 'b1');
+        "#,
+    )
+    .unwrap();
+
+    for bad in [
+        "",
+        "   ",
+        "%",
+        "_%",
+        "abc*",
+        "zzzz",
+        "a".repeat(65).as_str(),
+    ] {
+        let err = db.set_noise_muted(bad, true, None).unwrap_err();
+        assert!(
+            matches!(err, NadiError::InvalidFingerprint { .. }),
+            "input={bad:?}, err={err:?}"
+        );
+    }
+
+    // Wildcard-looking input is rejected rather than matching everything.
+    let err = db.set_noise_muted("abc", true, None).unwrap_err();
+    assert!(matches!(err, NadiError::AmbiguousFingerprint { .. }));
+    assert!(!err.to_string().contains("timestamp"));
+
+    // Unique prefix resolves, including uppercase input.
+    let resolved = db.set_noise_muted("ABC1", true, Some("known")).unwrap();
+    assert_eq!(resolved, "abc123");
+    let muted = db.list_noise_fingerprints(true).unwrap();
+    assert_eq!(muted.len(), 1);
+    assert_eq!(muted[0].fingerprint, "abc123");
+    assert_eq!(db.set_noise_muted("DEF7", false, None).unwrap(), "def789");
+}

@@ -772,7 +772,7 @@ fn handle_rollback(
 
     for (idx, cmd) in commands.iter().enumerate() {
         let cmd_str = recovery::format_command(cmd);
-        let status = Command::new(&cmd[0]).args(&cmd[1..]).status()?;
+        let status = execute_resolved_command(cmd)?.status()?;
         if !status.success() {
             let remaining = commands.len().saturating_sub(idx + 1);
             anyhow::bail!(
@@ -781,6 +781,35 @@ fn handle_rollback(
         }
     }
     Ok(())
+}
+
+fn allowlisted_binary(name: &str) -> Option<&'static str> {
+    match name {
+        "sudo" => Some("/usr/bin/sudo"),
+        "pacman" => Some("/usr/bin/pacman"),
+        "snapper" => Some("/usr/bin/snapper"),
+        "timeshift" => Some("/usr/bin/timeshift"),
+        _ => None,
+    }
+}
+
+fn execute_resolved_command(cmd: &[String]) -> Result<Command> {
+    let first = cmd
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("refusing to execute an empty rollback command"))?;
+    let resolved_first = allowlisted_binary(first)
+        .ok_or_else(|| anyhow::anyhow!("refusing to execute non-allowlisted binary '{first}'"))?;
+    let mut command = crate::sys::sanitized_command(resolved_first);
+    let mut args = cmd[1..].to_vec();
+    if first == "sudo" {
+        if let Some(second) = args.first_mut() {
+            if let Some(resolved) = allowlisted_binary(second) {
+                *second = resolved.to_string();
+            }
+        }
+    }
+    command.args(args);
+    Ok(command)
 }
 
 fn handle_pin(
@@ -1047,7 +1076,9 @@ fn print_rollback_plan(label: &str, plan: &RollbackPlan) {
 
     if let Some(ref snap) = plan.snapshot_fallback {
         println!("\nSnapshot Fallback ({}):", snap.backend.as_str());
-        println!("  {}", recovery::format_command(&snap.command));
+        if !snap.command.is_empty() {
+            println!("  {}", recovery::format_command(&snap.command));
+        }
         println!("  {}", snap.note);
     }
 
