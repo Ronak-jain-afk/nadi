@@ -697,7 +697,7 @@ fn build_providers_map<'a>(
         });
         for prov in &pkg.provides {
             let spec = parse_dep_spec(prov);
-            if spec.name.is_empty() || spec.name == pkg.name || spec.is_soname {
+            if spec.name.is_empty() || spec.name == pkg.name {
                 continue;
             }
             let owners = map.entry(spec.name).or_default();

@@ -256,6 +256,13 @@ fn pipewire_co_downgrade_closure_is_safe_when_all_archives_cached() {
     assert_eq!(plan.targets.len(), 4);
     assert!(plan.missing_archives.is_empty());
     assert!(plan.unresolved_conflicts.is_empty());
+    assert!(
+        plan.warnings.iter().any(|w| {
+            w.starts_with("SONAME_CHECK_RECOMMENDED:") && w.contains("libpipewire-0.3.so")
+        }),
+        "warnings={:?}",
+        plan.warnings
+    );
 
     // Single atomic pacman -U command containing all 4 archives.
     let cmd = plan.pacman_command.expect("atomic command present");
