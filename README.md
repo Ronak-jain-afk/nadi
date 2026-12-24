@@ -97,6 +97,12 @@ sudo pacman -U https://github.com/Ronak-jain-afk/nadi/releases/download/v0.1.2/n
 git clone https://github.com/Ronak-jain-afk/nadi.git && cd nadi/packaging && makepkg -si
 ```
 
+`makepkg` leaves ignored source extraction, build output, and package archives under `packaging/`. Remove them with:
+
+```bash
+./packaging/clean.sh
+```
+
 Note: Publication to the AUR (`yay -S nadi` / `paru -S nadi`) is pending AUR new-account registration reopening. An AUR-ready template is included at [packaging/PKGBUILD](packaging/PKGBUILD) with [packaging/.SRCINFO](packaging/.SRCINFO) and [packaging/nadi.install](packaging/nadi.install).
 
 ### Manual Build with Cargo
@@ -412,6 +418,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 cargo test --no-default-features
 bash -n packaging/PKGBUILD
+bash -n packaging/clean.sh
 ```
 
 Smoke-test the CLI against a temporary database:

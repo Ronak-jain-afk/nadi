@@ -37,7 +37,6 @@ pub enum BlameFocus {
 
 #[derive(Debug, Clone)]
 pub struct AppState {
-    pub db_path: PathBuf,
     pub pacman_conf_path: PathBuf,
     pub tab: Tab,
     pub should_quit: bool,
@@ -61,7 +60,6 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(
-        db_path: PathBuf,
         pacman_conf_path: PathBuf,
         transactions: Vec<TransactionWithDeltas>,
         blame: BlameReport,
@@ -69,7 +67,6 @@ impl AppState {
         read_only_ledger: bool,
     ) -> Self {
         Self {
-            db_path,
             pacman_conf_path,
             tab: Tab::Blame,
             should_quit: false,

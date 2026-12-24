@@ -1,5 +1,4 @@
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -235,24 +234,6 @@ impl SystemProbe for RealSystemProbe {
         let text = String::from_utf8_lossy(&output.stdout);
         try_parse_failed_units_json(&text, true)
     }
-
-    fn root_fstype(&self) -> Result<String> {
-        let Ok(mounts) = fs::read_to_string("/proc/mounts") else {
-            return Ok("unknown".to_string());
-        };
-        for line in mounts.lines() {
-            let mut parts = line.split_whitespace();
-            let _dev = parts.next();
-            let target = parts.next();
-            let fstype = parts.next();
-            if target == Some("/") {
-                if let Some(fs) = fstype {
-                    return Ok(fs.to_string());
-                }
-            }
-        }
-        Ok("unknown".to_string())
-    }
 }
 
 /// Read-only production implementation of [`PackageManager`].
@@ -339,11 +320,6 @@ impl PackageManager for RealPackageManager {
 
     fn local_packages(&self) -> Result<Vec<LocalPackageMeta>> {
         read_local_db(&self.local_db_path)
-    }
-
-    fn reverse_deps(&self, pkg: &str, depth: usize) -> Result<Vec<String>> {
-        let packages = self.local_packages()?;
-        Ok(compute_reverse_deps(&packages, pkg, depth))
     }
 
     fn vercmp(&self, a: &str, b: &str) -> Result<Ordering> {
@@ -601,66 +577,6 @@ pub fn parse_local_desc(content: &str) -> Option<LocalPackageMeta> {
 /// Strip version constraint operators (`=`, `>=`, `<=`, `>`, `<`) from a dependency spec.
 pub fn strip_dep_name(spec: &str) -> &str {
     spec.split(['=', '>', '<']).next().unwrap_or(spec).trim()
-}
-
-/// Compute reverse dependents up to `depth` hops from local package metadata.
-pub fn compute_reverse_deps(
-    packages: &[LocalPackageMeta],
-    target: &str,
-    depth: usize,
-) -> Vec<String> {
-    if depth == 0 {
-        return Vec::new();
-    }
-
-    // Map provided virtual/soname name -> owning package names.
-    let mut providers: HashMap<&str, Vec<&str>> = HashMap::new();
-    for pkg in packages {
-        providers.entry(&pkg.name).or_default().push(&pkg.name);
-        for prov in &pkg.provides {
-            let p_name = crate::recovery::parse_dep_spec(prov).name;
-            if !p_name.is_empty() {
-                providers.entry(p_name).or_default().push(&pkg.name);
-            }
-        }
-    }
-
-    // Map dependency package name -> direct reverse dependents.
-    let mut rev_map: HashMap<&str, HashSet<&str>> = HashMap::new();
-    for pkg in packages {
-        for dep in &pkg.depends {
-            let dep_name = crate::recovery::parse_dep_spec(dep).name;
-            if let Some(owners) = providers.get(dep_name) {
-                for owner in owners {
-                    if *owner != pkg.name.as_str() {
-                        rev_map.entry(*owner).or_default().insert(&pkg.name);
-                    }
-                }
-            }
-        }
-    }
-
-    let mut visited = HashSet::new();
-    visited.insert(target);
-    let mut queue = VecDeque::new();
-    queue.push_back((target, 0usize));
-    let mut result = Vec::new();
-
-    while let Some((current, d)) = queue.pop_front() {
-        if d >= depth {
-            continue;
-        }
-        if let Some(rev) = rev_map.get(current) {
-            for r in rev {
-                if visited.insert(*r) {
-                    result.push((*r).to_string());
-                    queue.push_back((*r, d + 1));
-                }
-            }
-        }
-    }
-    result.sort();
-    result
 }
 
 /// Parse `[options]` section of `/etc/pacman.conf` for `CacheDir`, `IgnorePkg`, and `Architecture`.

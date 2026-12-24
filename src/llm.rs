@@ -267,17 +267,11 @@ impl LlmClient for HttpLlmClient {
             .send_json(&payload)
             .map_err(|e| NadiError::Config(e.to_string()))?;
 
-        let parsed: ChatCompletionResponse = resp
+        let body = resp
             .body_mut()
-            .read_json()
+            .read_to_string()
             .map_err(|e| NadiError::Config(e.to_string()))?;
-
-        parsed
-            .choices
-            .first()
-            .map(|c| c.message.content.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| NadiError::Config("LLM response contained no completion text".into()))
+        parse_chat_completion_response(&body)
     }
 }
 

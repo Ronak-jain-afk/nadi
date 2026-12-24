@@ -201,7 +201,6 @@ pub fn evaluate_boot(
         has_new_crit,
         new_error_count,
         correlated_err_count,
-        failed_system_units.len() + failed_user_units.len(),
     );
 
     Ok(BootEvaluation {
@@ -267,7 +266,6 @@ pub fn classify_health_status(
     has_new_crit: bool,
     new_error_count: usize,
     correlated_new_err_count: usize,
-    _total_failed_units: usize,
 ) -> HealthStatus {
     if new_failed_units >= 1 || has_new_crit || correlated_new_err_count >= 3 {
         HealthStatus::Regressed

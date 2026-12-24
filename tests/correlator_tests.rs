@@ -11,7 +11,7 @@ use nadi::db::{
     TransactionStatus,
 };
 use nadi::error::Result;
-use nadi::sys::{compute_reverse_deps, parse_failed_units_json, read_local_db, vercmp_fallback};
+use nadi::sys::{parse_failed_units_json, read_local_db, vercmp_fallback};
 use nadi::traits::{
     CachedArchive, FailedUnit, JournalEntry, LocalPackageMeta, PackageManager, PacmanConfig,
     SystemProbe,
@@ -36,9 +36,6 @@ impl PackageManager for MockPkgMgr {
     }
     fn local_packages(&self) -> Result<Vec<LocalPackageMeta>> {
         Ok(self.local_pkgs.clone())
-    }
-    fn reverse_deps(&self, pkg: &str, depth: usize) -> Result<Vec<String>> {
-        Ok(compute_reverse_deps(&self.local_pkgs, pkg, depth))
     }
     fn vercmp(&self, a: &str, b: &str) -> Result<Ordering> {
         Ok(vercmp_fallback(a, b))
@@ -66,9 +63,6 @@ impl SystemProbe for EmptyProbe {
     fn failed_user_units(&self, _uid: Option<u32>) -> Result<Vec<FailedUnit>> {
         Ok(Vec::new())
     }
-    fn root_fstype(&self) -> Result<String> {
-        Ok("btrfs".into())
-    }
 }
 
 fn local_db_fixture_path() -> PathBuf {
@@ -76,14 +70,16 @@ fn local_db_fixture_path() -> PathBuf {
 }
 
 #[test]
-fn local_db_reader_parses_pins_and_reverse_deps() {
+fn local_db_reader_parses_packages() {
     let pkgs = read_local_db(&local_db_fixture_path()).unwrap();
     assert_eq!(pkgs.len(), 4);
 
-    let rdeps = compute_reverse_deps(&pkgs, "libpipewire", 1);
-    assert!(rdeps.contains(&"pipewire".to_string()));
-    assert!(rdeps.contains(&"pipewire-pulse".to_string()));
-    assert!(rdeps.contains(&"pipewire-audio".to_string()));
+    let pipewire = pkgs.iter().find(|pkg| pkg.name == "pipewire").unwrap();
+    assert_eq!(pipewire.version, "1:1.6.12-1");
+    assert!(pipewire
+        .depends
+        .iter()
+        .any(|dep| dep.contains("libpipewire")));
 }
 
 #[test]
@@ -675,9 +671,6 @@ impl SystemProbe for ColdStartProbe {
     fn failed_user_units(&self, _uid: Option<u32>) -> Result<Vec<FailedUnit>> {
         Ok(Vec::new())
     }
-    fn root_fstype(&self) -> Result<String> {
-        Ok("btrfs".into())
-    }
 }
 
 #[test]
@@ -767,9 +760,6 @@ impl SystemProbe for LiveSignalProbe {
     }
     fn failed_user_units(&self, _uid: Option<u32>) -> Result<Vec<FailedUnit>> {
         Ok(self.failed_user.clone())
-    }
-    fn root_fstype(&self) -> Result<String> {
-        Ok("btrfs".into())
     }
 }
 

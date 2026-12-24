@@ -41,5 +41,7 @@ jobs:
       - name: Test (no default features)
         run: cargo test --no-default-features
 
-      - name: Validate PKGBUILD syntax
-        run: bash -n packaging/PKGBUILD
+      - name: Validate packaging scripts
+        run: |
+          bash -n packaging/PKGBUILD
+          bash -n packaging/clean.sh

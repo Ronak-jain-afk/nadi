@@ -33,7 +33,6 @@ pub fn run_tui(db_path: &Path) -> Result<()> {
     let pinned = db.list_active_pinned_packages()?;
 
     let mut state = AppState::new(
-        db_path.to_path_buf(),
         Path::new(DEFAULT_PACMAN_CONF).to_path_buf(),
         transactions,
         blame_report,

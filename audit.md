@@ -241,15 +241,19 @@
 - **Status:** **FIXED** (2026-12-24).
 - **Fix applied:** Removed the entire unused confirmation-modal surface (`ConfirmAction`, `confirm_modal`, `render_confirm_modal`) as part of R10; the TUI is now consistently preview-only with CLI apply guidance and tests covering the real `p`/`y` key path.
 
-### D2. `AppState.db_path` is stored but never read
+### D2. `AppState.db_path` is stored but never read — **FIXED**
 - **File:** `src/tui/state.rs:45-46`, construction at `71-85`
 - **Finding:** Search shows no read-site for `state.db_path`; it is dead state.
+- **Status:** **FIXED** (2026-12-24).
+- **Fix applied:** Removed the unused `db_path` field from `AppState` and its constructor parameter, updating `run_tui` and the TUI render tests.
 
-### D3. Unused `classify_health_status` parameter
+### D3. Unused `classify_health_status` parameter — **FIXED**
 - **File:** `src/watchdog.rs:205-212`
 - **Finding:** `_total_failed_units` is deliberately prefixed underscore and ignored. Either remove it or use it in the health rule.
+- **Status:** **FIXED** (2026-12-24).
+- **Fix applied:** Removed the ignored `_total_failed_units` parameter from `classify_health_status` and its `evaluate_boot` call site; the health rule now exposes only the inputs it actually uses.
 
-### D4. Public helpers with no production call site
+### D4. Public helpers with no production call site — **FIXED**
 - **Files/items:**
   - `src/config.rs:29-44`: `Config::with_db_path`, `with_pacman_log`, `with_cache_dirs` (appear unused outside definitions).
   - `src/recovery.rs:40-48`: `SafetyStatus::to_rollback_status` (no production caller found).
@@ -257,11 +261,15 @@
   - `src/db.rs:1605-1626`: `get_blame_results` appears used only by tests; production blame writes/reads via other paths.
   - `src/traits.rs:101-135`: Several trait methods are annotated `#[allow(dead_code)]`, hiding unused interface requirements (`root_fstype`, `reverse_deps`, etc.).
 - **Impact:** API surface confusion, misleading documentation, unnecessary maintenance. `#[allow(dead_code)]` suppresses useful compiler warnings.
+- **Status:** **FIXED** (2026-12-24).
+- **Fix applied:** Removed the unused `Config` struct/builders (keeping default path constants), removed `SafetyStatus::to_rollback_status`, and wired `HttpLlmClient::explain` through the shared `parse_chat_completion_response` parser. Removed the test-only `LedgerDb::get_blame_results` API along with its `BlameResultRecord` row type/decoder and newly unused `RollbackStatus::parse`; R5 snapshot corrupt-JSON coverage remains in `tests/watchdog_tests.rs`. Removed all trait-level `#[allow(dead_code)]` attributes and the unused `SystemProbe::root_fstype`, `PackageManager::reverse_deps`, and `compute_reverse_deps` helpers from implementations and test mocks, updating the local-DB fixture test to assert parsed package metadata.
 
-### D5. Ignored packaging build artifacts are bloating the workspace
+### D5. Ignored packaging build artifacts are bloating the workspace — **FIXED**
 - **Paths:** `packaging/src/` (~1.5 GB), `packaging/pkg/` (~5 MB), `packaging/nadi-0.1.0.tar.gz`, `packaging/nadi-0.1.0-1-x86_64.pkg.tar.zst`
 - **Finding:** These are ignored by `.gitignore`, but are present in the working tree and contain an entire duplicated copy of the source and target build tree. They are not tracked, so not part of Git history, but can confuse searches/scans and consume space.
 - **Fix:** Add cleanup instructions/scripts; avoid scanning ignored artifact trees; keep only tracked packaging templates in repo.
+- **Status:** **FIXED** (2026-12-24).
+- **Fix applied:** Added executable `packaging/clean.sh` to remove ignored `src/`, `pkg/`, source archives, and package archives while preserving tracked templates; documented it under README source-build instructions and validated it in the packaging CI script check. Cleaned the existing ignored packaging artifacts (including the ~3.1 GB `packaging/src` tree) from the workspace so only tracked packaging templates remain.
 
 ---
 

@@ -98,14 +98,12 @@ pub struct ExplainerPrompt {
 }
 
 /// Read-only system probe abstraction (mocked in tests).
-#[allow(dead_code)]
 pub trait SystemProbe {
     fn boot_id(&self) -> Result<String>;
     fn kernel_version(&self) -> Result<String>;
     fn journal_errors(&self, boot_selector: &str, min_priority: u8) -> Result<Vec<JournalEntry>>;
     fn failed_system_units(&self) -> Result<Vec<FailedUnit>>;
     fn failed_user_units(&self, uid: Option<u32>) -> Result<Vec<FailedUnit>>;
-    fn root_fstype(&self) -> Result<String>;
 }
 
 /// Result of a version comparison, including whether a best-effort fallback was used.
@@ -116,13 +114,11 @@ pub struct VersionOrdering {
 }
 
 /// Read-only package manager abstraction (mocked in tests).
-#[allow(dead_code)]
 pub trait PackageManager {
     fn parse_pacman_conf(&self) -> Result<PacmanConfig>;
     fn query_owner(&self, path: &Path) -> Result<Option<String>>;
     fn unit_fragment_path(&self, unit: &str, is_user: bool) -> Result<Option<PathBuf>>;
     fn local_packages(&self) -> Result<Vec<LocalPackageMeta>>;
-    fn reverse_deps(&self, pkg: &str, depth: usize) -> Result<Vec<String>>;
     fn vercmp(&self, a: &str, b: &str) -> Result<Ordering>;
     fn vercmp_with_source(&self, a: &str, b: &str) -> Result<VersionOrdering> {
         Ok(VersionOrdering {
@@ -134,7 +130,6 @@ pub trait PackageManager {
 }
 
 /// Read-only snapshot provider abstraction (mocked in tests).
-#[allow(dead_code)]
 pub trait SnapshotProvider {
     fn backend_name(&self) -> SnapshotBackend;
     fn list_snapshots(&self) -> Result<Vec<SnapshotInfo>>;
@@ -142,7 +137,6 @@ pub trait SnapshotProvider {
 }
 
 /// Optional local LLM client abstraction (mocked in tests).
-#[allow(dead_code)]
 pub trait LlmClient {
     fn explain(&self, prompt: &ExplainerPrompt) -> Result<String>;
 }

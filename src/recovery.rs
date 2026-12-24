@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::db::{PackageAction, PackageDeltaRecord, RollbackStatus, TransactionWithDeltas};
+use crate::db::{PackageAction, PackageDeltaRecord, TransactionWithDeltas};
 use crate::error::{NadiError, Result};
 use crate::traits::{
     CachedArchive, LocalPackageMeta, PackageManager, SnapshotBackend, SnapshotInfo,
@@ -35,15 +35,6 @@ impl SafetyStatus {
             Self::SafeWithCoDowngrade => "[CO-DOWNGRADE]",
             Self::PartialCacheMissing => "[CACHE-MISS]",
             Self::UnsafeBlocked => "[BLOCKED]",
-        }
-    }
-
-    pub fn to_rollback_status(&self) -> RollbackStatus {
-        match self {
-            Self::Safe => RollbackStatus::Safe,
-            Self::SafeWithCoDowngrade => RollbackStatus::CoDowngradeRequired,
-            Self::PartialCacheMissing => RollbackStatus::CacheMissing,
-            Self::UnsafeBlocked => RollbackStatus::UnsafeBlocked,
         }
     }
 }
