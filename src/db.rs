@@ -110,7 +110,6 @@ CREATE TABLE IF NOT EXISTS blame_results (
     old_version       TEXT,
     new_version       TEXT,
     reasons_json      TEXT    NOT NULL,
-    rollback_status   TEXT    CHECK (rollback_status IN ('safe', 'co_downgrade_required', 'cache_missing', 'unsafe_blocked')),
     computed_at       TEXT    NOT NULL,
     UNIQUE (boot_snapshot_id, package_name)
 );
@@ -451,43 +450,6 @@ impl Confidence {
             Self::Low => "low",
         }
     }
-
-    pub fn parse(raw: &str) -> Self {
-        match raw {
-            "high" => Self::High,
-            "medium" => Self::Medium,
-            _ => Self::Low,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RollbackStatus {
-    Safe,
-    CoDowngradeRequired,
-    CacheMissing,
-    UnsafeBlocked,
-}
-
-impl RollbackStatus {
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Safe => "safe",
-            Self::CoDowngradeRequired => "co_downgrade_required",
-            Self::CacheMissing => "cache_missing",
-            Self::UnsafeBlocked => "unsafe_blocked",
-        }
-    }
-
-    pub fn parse(raw: &str) -> Self {
-        match raw {
-            "safe" => Self::Safe,
-            "co_downgrade_required" => Self::CoDowngradeRequired,
-            "cache_missing" => Self::CacheMissing,
-            _ => Self::UnsafeBlocked,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -596,22 +558,6 @@ pub struct NewBlameResult {
     pub old_version: Option<String>,
     pub new_version: Option<String>,
     pub reasons: Vec<BlameReason>,
-    pub rollback_status: Option<RollbackStatus>,
-    pub computed_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BlameResultRecord {
-    pub id: i64,
-    pub boot_snapshot_id: i64,
-    pub transaction_id: Option<i64>,
-    pub package_name: String,
-    pub score: i32,
-    pub confidence: Confidence,
-    pub old_version: Option<String>,
-    pub new_version: Option<String>,
-    pub reasons: Vec<BlameReason>,
-    pub rollback_status: Option<RollbackStatus>,
     pub computed_at: String,
 }
 
@@ -1595,8 +1541,8 @@ impl LedgerDb {
                 r#"
                 INSERT INTO blame_results (
                     boot_snapshot_id, transaction_id, package_name, score, confidence,
-                    old_version, new_version, reasons_json, rollback_status, computed_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                    old_version, new_version, reasons_json, computed_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
                 "#,
             )
             .map_err(|e| NadiError::from_sqlite(&self.path, e))?;
@@ -1611,7 +1557,6 @@ impl LedgerDb {
                 r.old_version,
                 r.new_version,
                 reasons_json,
-                r.rollback_status.map(|s| s.as_str()),
                 r.computed_at,
             ])
             .map_err(|e| NadiError::from_sqlite(&self.path, e))?;
@@ -1621,29 +1566,6 @@ impl LedgerDb {
             .commit()
             .map_err(|e| NadiError::from_sqlite(&self.path, e))?;
         Ok(())
-    }
-
-    pub fn get_blame_results(&self, boot_snapshot_id: i64) -> Result<Vec<BlameResultRecord>> {
-        let mut stmt = self
-            .conn
-            .prepare(
-                r#"
-                SELECT id, boot_snapshot_id, transaction_id, package_name, score, confidence,
-                       old_version, new_version, reasons_json, rollback_status, computed_at
-                FROM blame_results
-                WHERE boot_snapshot_id = ?1
-                ORDER BY score DESC, package_name ASC
-                "#,
-            )
-            .map_err(|e| NadiError::from_sqlite(&self.path, e))?;
-        let rows = stmt
-            .query_map(params![boot_snapshot_id], row_to_blame_result)
-            .map_err(|e| NadiError::from_sqlite(&self.path, e))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|e| NadiError::from_sqlite(&self.path, e))?);
-        }
-        Ok(out)
     }
 
     pub fn list_active_pinned_packages(&self) -> Result<Vec<PinnedPackageRecord>> {
@@ -2242,27 +2164,6 @@ fn row_to_boot_error(row: &rusqlite::Row<'_>) -> rusqlite::Result<BootErrorRecor
         exe_path: row.get(9)?,
         syslog_identifier: row.get(10)?,
         normalized_message: row.get(11)?,
-    })
-}
-
-fn row_to_blame_result(row: &rusqlite::Row<'_>) -> rusqlite::Result<BlameResultRecord> {
-    let conf_raw: String = row.get(5)?;
-    let reasons_json: String = row.get(8)?;
-    let rollback_raw: Option<String> = row.get(9)?;
-    let reasons =
-        serde_json::from_str(&reasons_json).map_err(|e| json_column_error(8, "reasons_json", e))?;
-    Ok(BlameResultRecord {
-        id: row.get(0)?,
-        boot_snapshot_id: row.get(1)?,
-        transaction_id: row.get(2)?,
-        package_name: row.get(3)?,
-        score: row.get(4)?,
-        confidence: Confidence::parse(&conf_raw),
-        old_version: row.get(6)?,
-        new_version: row.get(7)?,
-        reasons,
-        rollback_status: rollback_raw.as_deref().map(RollbackStatus::parse),
-        computed_at: row.get(10)?,
     })
 }
 

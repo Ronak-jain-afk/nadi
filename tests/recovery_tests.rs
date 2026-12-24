@@ -43,13 +43,6 @@ impl PackageManager for MockRecoveryPkgMgr {
     fn local_packages(&self) -> Result<Vec<LocalPackageMeta>> {
         Ok(self.local_pkgs.clone())
     }
-    fn reverse_deps(&self, pkg: &str, depth: usize) -> Result<Vec<String>> {
-        Ok(nadi::sys::compute_reverse_deps(
-            &self.local_pkgs,
-            pkg,
-            depth,
-        ))
-    }
     fn vercmp(&self, a: &str, b: &str) -> Result<Ordering> {
         Ok(vercmp_fallback(a, b))
     }
@@ -445,14 +438,7 @@ fn tui_renders_all_tabs_and_modal_cleanly_at_80x24_ascii_only() {
         window_tx_count: 1,
     };
 
-    let mut state = AppState::new(
-        dir.path().join("ledger.db"),
-        PathBuf::from("/etc/pacman.conf"),
-        txs,
-        blame,
-        vec![],
-        true,
-    );
+    let mut state = AppState::new(PathBuf::from("/etc/pacman.conf"), txs, blame, vec![], true);
 
     let buffer_to_string = |st: &AppState| -> String {
         let backend = TestBackend::new(80, 24);
@@ -692,9 +678,6 @@ impl PackageManager for FailingRecoveryPkgMgr {
             Ok(Vec::new())
         }
     }
-    fn reverse_deps(&self, _pkg: &str, _depth: usize) -> Result<Vec<String>> {
-        Ok(Vec::new())
-    }
     fn vercmp(&self, a: &str, b: &str) -> Result<Ordering> {
         Ok(vercmp_fallback(a, b))
     }
@@ -895,14 +878,7 @@ fn tui_renders_non_ascii_boot_id_and_fingerprint_without_panicking() {
         window_tx_count: 1,
     };
 
-    let mut state = AppState::new(
-        dir.path().join("ledger.db"),
-        PathBuf::from("/etc/pacman.conf"),
-        txs,
-        blame,
-        vec![],
-        true,
-    );
+    let mut state = AppState::new(PathBuf::from("/etc/pacman.conf"), txs, blame, vec![], true);
     state.tab = Tab::Blame;
 
     let backend = TestBackend::new(80, 24);
@@ -950,9 +926,6 @@ impl PackageManager for ApproximateRecoveryPkgMgr<'_> {
     }
     fn local_packages(&self) -> Result<Vec<LocalPackageMeta>> {
         self.0.local_packages()
-    }
-    fn reverse_deps(&self, pkg: &str, depth: usize) -> Result<Vec<String>> {
-        self.0.reverse_deps(pkg, depth)
     }
     fn vercmp(&self, a: &str, b: &str) -> Result<Ordering> {
         self.0.vercmp(a, b)

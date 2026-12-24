@@ -1332,9 +1332,6 @@ mod tests {
         fn failed_user_units(&self, _uid: Option<u32>) -> NadiResult<Vec<FailedUnit>> {
             Ok(Vec::new())
         }
-        fn root_fstype(&self) -> NadiResult<String> {
-            Ok("btrfs".into())
-        }
     }
 
     struct NoopPkgMgr;
@@ -1350,9 +1347,6 @@ mod tests {
             Ok(None)
         }
         fn local_packages(&self) -> NadiResult<Vec<LocalPackageMeta>> {
-            Ok(Vec::new())
-        }
-        fn reverse_deps(&self, _pkg: &str, _depth: usize) -> NadiResult<Vec<String>> {
             Ok(Vec::new())
         }
         fn vercmp(&self, _a: &str, _b: &str) -> NadiResult<std::cmp::Ordering> {

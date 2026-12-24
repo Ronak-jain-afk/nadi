@@ -373,7 +373,6 @@ pub fn run_blame(
                     old_version: s.old_version.clone(),
                     new_version: s.new_version.clone(),
                     reasons: s.reasons.clone(),
-                    rollback_status: None,
                     computed_at: computed_at.clone(),
                 })
                 .collect();
