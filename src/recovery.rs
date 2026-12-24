@@ -337,6 +337,25 @@ pub fn plan_transaction_rollback(
     )
 }
 
+fn sibling_co_downgrade_target(
+    sibling: &PackageDeltaRecord,
+    tx_id: i64,
+    reason: String,
+) -> Option<RollbackTarget> {
+    let old_version = sibling.old_version.clone()?;
+    Some(RollbackTarget {
+        package_name: sibling.package_name.clone(),
+        target_version: old_version,
+        current_version: sibling.new_version.clone(),
+        transaction_id: Some(tx_id),
+        added_as_co_downgrade: true,
+        reason,
+        archive_path: None,
+        arch: sibling.arch.clone(),
+        has_sig: false,
+    })
+}
+
 fn evaluate_rollback_plan(
     initial_targets: Vec<RollbackTarget>,
     tx: &TransactionWithDeltas,
@@ -456,24 +475,19 @@ fn evaluate_rollback_plan(
                     }
 
                     if let Some(sibling) = sibling_old_versions.get(pkg.name.as_str()) {
-                        let sib_old = sibling.old_version.clone().unwrap_or_default();
                         if !targets.contains_key(&pkg.name)
                             && !additions.iter().any(|a| a.package_name == pkg.name)
                         {
-                            additions.push(RollbackTarget {
-                                package_name: pkg.name.clone(),
-                                target_version: sib_old,
-                                current_version: sibling.new_version.clone(),
-                                transaction_id: Some(tx.transaction.id),
-                                added_as_co_downgrade: true,
-                                reason: format!(
+                            if let Some(target) = sibling_co_downgrade_target(
+                                sibling,
+                                tx.transaction.id,
+                                format!(
                                     "co-downgrade required by {} (depends on {})",
                                     target_name, raw_dep
                                 ),
-                                archive_path: None,
-                                arch: sibling.arch.clone(),
-                                has_sig: false,
-                            });
+                            ) {
+                                additions.push(target);
+                            }
                         }
                     } else {
                         let key = (pkg.name.clone(), raw_dep.clone(), target_name.to_string());
@@ -514,21 +528,16 @@ fn evaluate_rollback_plan(
                         && !targets.contains_key(dep.name)
                         && !additions.iter().any(|a| a.package_name == dep.name)
                     {
-                        let sib_old = sibling.old_version.clone().unwrap_or_default();
-                        additions.push(RollbackTarget {
-                            package_name: dep.name.to_string(),
-                            target_version: sib_old,
-                            current_version: sibling.new_version.clone(),
-                            transaction_id: Some(tx.transaction.id),
-                            added_as_co_downgrade: true,
-                            reason: format!(
+                        if let Some(added) = sibling_co_downgrade_target(
+                            sibling,
+                            tx.transaction.id,
+                            format!(
                                 "exact sibling pin {}={} from {}",
                                 dep.name, req_ver, target.package_name
                             ),
-                            archive_path: None,
-                            arch: sibling.arch.clone(),
-                            has_sig: false,
-                        });
+                        ) {
+                            additions.push(added);
+                        }
                     }
                 }
             }
@@ -777,6 +786,29 @@ fn select_provider_snapshot_id(
         .map(|s| s.id))
 }
 
+/// Build the preview command for restoring a Snapper snapshot.
+pub fn snapper_rollback_command(config: &str, snapshot_id: &str) -> Vec<String> {
+    vec![
+        "sudo".to_string(),
+        "snapper".to_string(),
+        "-c".to_string(),
+        config.to_string(),
+        "undochange".to_string(),
+        format!("{snapshot_id}..0"),
+    ]
+}
+
+/// Build the preview command for restoring a Timeshift snapshot.
+pub fn timeshift_rollback_command(snapshot_id: &str) -> Vec<String> {
+    vec![
+        "sudo".to_string(),
+        "timeshift".to_string(),
+        "--restore".to_string(),
+        "--snapshot".to_string(),
+        snapshot_id.to_string(),
+    ]
+}
+
 fn build_snapshot_fallback(
     pre_snapshot_id: Option<&str>,
     recorded_backend: Option<SnapshotBackend>,
@@ -819,14 +851,7 @@ fn build_snapshot_fallback(
         return Ok(Some(SnapshotFallback {
             backend: SnapshotBackend::Snapper,
             snapshot_id: Some(pre.to_string()),
-            command: vec![
-                "sudo".to_string(),
-                "snapper".to_string(),
-                "-c".to_string(),
-                DEFAULT_SNAPPER_CONFIG.to_string(),
-                "undochange".to_string(),
-                format!("{pre}..0"),
-            ],
+            command: snapper_rollback_command(DEFAULT_SNAPPER_CONFIG, pre),
             note: "Snapper pre-snapshot recorded in ledger; run 'nadi sync-log' after restore."
                 .to_string(),
         }));
@@ -1298,18 +1323,11 @@ impl SnapshotProvider for RealSnapperProvider {
         };
 
         let text = String::from_utf8_lossy(&out.stdout);
-        Ok(parse_snapper_json(&text))
+        parse_snapper_json(&text)
     }
 
     fn rollback_command(&self, snapshot_id: &str) -> Vec<String> {
-        vec![
-            "sudo".to_string(),
-            "snapper".to_string(),
-            "-c".to_string(),
-            self.config.clone(),
-            "undochange".to_string(),
-            format!("{snapshot_id}..0"),
-        ]
+        snapper_rollback_command(&self.config, snapshot_id)
     }
 }
 
@@ -1346,17 +1364,11 @@ impl SnapshotProvider for RealTimeshiftProvider {
             )));
         }
         let text = String::from_utf8_lossy(&output.stdout);
-        Ok(parse_timeshift_list(&text))
+        parse_timeshift_list(&text)
     }
 
     fn rollback_command(&self, snapshot_id: &str) -> Vec<String> {
-        vec![
-            "sudo".to_string(),
-            "timeshift".to_string(),
-            "--restore".to_string(),
-            "--snapshot".to_string(),
-            snapshot_id.to_string(),
-        ]
+        timeshift_rollback_command(snapshot_id)
     }
 }
 
@@ -1373,53 +1385,68 @@ pub fn detect_snapshot_provider() -> Option<Box<dyn SnapshotProvider>> {
 }
 
 /// Parse `snapper --jsonout --iso list` JSON output (supports object-keyed or array form).
-pub fn parse_snapper_json(input: &str) -> Vec<SnapshotInfo> {
+pub fn parse_snapper_json(input: &str) -> Result<Vec<SnapshotInfo>> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
-        return Vec::new();
+        return Err(NadiError::Config(
+            "snapper list returned no JSON data".to_string(),
+        ));
     }
-    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-        return Vec::new();
-    };
+    let val: Value = serde_json::from_str(trimmed)
+        .map_err(|e| NadiError::Config(format!("malformed snapper JSON output: {e}")))?;
     let arr = match val {
-        Value::Array(a) => a,
+        Value::Array(arr) => arr,
         Value::Object(map) => map
             .values()
             .find_map(|v| v.as_array().cloned())
-            .unwrap_or_default(),
-        _ => return Vec::new(),
+            .ok_or_else(|| {
+                NadiError::Config(
+                    "malformed snapper JSON output: expected an array or an object containing one"
+                        .to_string(),
+                )
+            })?,
+        _ => {
+            return Err(NadiError::Config(
+                "malformed snapper JSON output: expected an array or object".to_string(),
+            ))
+        }
     };
 
     let mut out = Vec::new();
     for item in arr {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
+        let obj = item.as_object().ok_or_else(|| {
+            NadiError::Config(
+                "malformed snapper JSON output: expected snapshot objects".to_string(),
+            )
+        })?;
         let num = match obj.get("number") {
             Some(Value::Number(n)) => n.to_string(),
-            Some(Value::String(s)) => s.clone(),
-            _ => continue,
+            Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+            _ => {
+                return Err(NadiError::Config(
+                    "malformed snapper JSON output: snapshot entry missing 'number'".to_string(),
+                ))
+            }
         };
         let pre_number = obj.get("pre-number").and_then(|v| match v {
             Value::Number(n) => Some(n.to_string()),
             Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
             _ => None,
         });
-        let get_str = |k: &str| {
-            obj.get(k)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string()
+        // Optional descriptive fields may legitimately be absent.
+        let get_optional_str = |k: &str| match obj.get(k).and_then(Value::as_str) {
+            Some(value) => value.to_string(),
+            None => String::new(),
         };
         out.push(SnapshotInfo {
             id: num,
-            snapshot_type: get_str("type"),
+            snapshot_type: get_optional_str("type"),
             pre_number,
-            date: get_str("date"),
-            description: get_str("description"),
+            date: get_optional_str("date"),
+            description: get_optional_str("description"),
         });
     }
-    out
+    Ok(out)
 }
 
 /// Parse `/etc/timeshift/timeshift.json` to check if Btrfs mode is configured.
@@ -1446,19 +1473,25 @@ pub fn parse_timeshift_config_enabled(input: &str) -> bool {
 }
 
 /// Parse tabular `timeshift --list` output into [`SnapshotInfo`] entries.
-pub fn parse_timeshift_list(input: &str) -> Vec<SnapshotInfo> {
+pub fn parse_timeshift_list(input: &str) -> Result<Vec<SnapshotInfo>> {
     let mut out = Vec::new();
-    for line in input.lines() {
+    for (line_idx, line) in input.lines().enumerate() {
         let trimmed = line.trim();
         if !trimmed.contains('>') {
             continue;
         }
         let Some((_, rest)) = trimmed.split_once('>') else {
-            continue;
+            return Err(NadiError::Config(format!(
+                "malformed timeshift --list output on line {}: missing snapshot marker",
+                line_idx + 1
+            )));
         };
         let parts: Vec<&str> = rest.split_whitespace().collect();
         if parts.len() < 2 {
-            continue;
+            return Err(NadiError::Config(format!(
+                "malformed timeshift --list output on line {}: snapshot name and tag required",
+                line_idx + 1
+            )));
         }
         let name = parts[0];
         let tag = parts[1];
@@ -1475,7 +1508,7 @@ pub fn parse_timeshift_list(input: &str) -> Vec<SnapshotInfo> {
             description,
         });
     }
-    out
+    Ok(out)
 }
 
 fn fixed_binary_exists(path: &str) -> bool {

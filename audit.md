@@ -275,21 +275,35 @@
 
 ## 4. Duplicate Code and Maintenance Risks
 
-1. **Response parsing duplicated**
+1. **Response parsing duplicated — FIXED**
    - `src/llm.rs:210-220` (`parse_chat_completion_response`) and `src/llm.rs:270-282` (`HttpLlmClient::explain`) both parse `choices[0].message.content` and validate non-empty content. They can drift; make HTTP client call the pure parser.
-2. **Sanitizer duplicated**
+   - **Status:** **FIXED** (2026-12-24).
+   - **Fix applied:** `HttpLlmClient::explain` now calls the shared `parse_chat_completion_response` parser from D4, leaving one implementation for both production HTTP responses and the pure parser tests in `tests/llm_tests.rs`.
+2. **Sanitizer duplicated — FIXED**
    - `replace_xauth_tokens` exists in both `src/llm.rs:331-355` and `src/watchdog.rs` (normalization pipeline). Similar `truncate_chars` logic exists in `src/llm.rs:374-380` and `src/watchdog.rs`.
    - Consolidate into a shared text-normalization module so LLM privacy and journal fingerprinting stay consistent.
-3. **EVR splitting duplicated**
+   - **Status:** **FIXED** (2026-12-24).
+   - **Fix applied:** Added `src/text.rs` with shared `replace_xauth_tokens`, `replace_home_paths`, `truncate_chars`, and `truncate_bytes` helpers (with Unicode boundary tests). `src/llm.rs` and `src/watchdog.rs` now import these helpers and keep their duplicate local implementations removed.
+3. **EVR splitting duplicated — FIXED**
    - `split_evr` appears in `src/recorder.rs:690-700` and `src/sys.rs:574-582`. Centralize version parsing/splitting, and eventually reuse the same implementation for `classify_bump` and `vercmp_fallback`.
-4. **Error swallowing pattern repeated**
+   - **Status:** **FIXED** (2026-12-24).
+   - **Fix applied:** Added `src/version.rs` with shared `Evr`/`split_evr`/`pkgrel_or_zero` (preserving `Option` pkgrel for ALPM comparison semantics and implicit `"0"` pkgrel for bump classification). Both `recorder::classify_bump` and `sys::vercmp_fallback` now use it, with epoch/hyphen/missing-pkgrel unit tests.
+4. **Error swallowing pattern repeated — FIXED**
    - `.unwrap_or_default()` / `.ok()` appears in `recovery.rs`, `correlator.rs`, `watchdog.rs`, `recorder.rs`, `sys.rs`, and `db.rs`. Standardize on explicit "data unavailable" states rather than empty defaults, especially for safety-critical paths.
-5. **Sibling exact-pin expansion code duplicated**
+   - **Status:** **FIXED** (2026-12-24).
+   - **Fix applied:** Replaced operational error swallowing with propagation or explicit unavailable states: `watchdog` now propagates `query_owner` and avoids `unwrap_or_default` baseline defaults; `recorder` propagates pending target-hint JSON corruption and only treats a missing log file (`NotFound`) as no pending command; `sys` removed the lossy public `parse_journal_jsonl`/`parse_failed_units_json` wrappers and rejects malformed `PRIORITY`/`__REALTIME_TIMESTAMP` fields while keeping clearly optional display metadata empty; `recovery` makes `parse_snapper_json` and `parse_timeshift_list` return errors on malformed output and propagates them through the real snapshot providers; remaining `.ok()` uses are explicitly optional timestamp parses, not dropped operational errors. Updated integration tests to use the fallible `try_parse_*` parsers and added malformed parser cases.
+5. **Sibling exact-pin expansion code duplicated — FIXED**
    - `src/recovery.rs:378-417` and `src/recovery.rs:437-462` both build co-downgrade targets with nearly identical `sibling_old_versions` logic. Extract a helper to avoid divergent `unwrap_or_default()` behavior and reason strings.
-6. **Snapshot fallback command construction duplicated**
+   - **Status:** **FIXED** (2026-12-24).
+   - **Fix applied:** Extracted `sibling_co_downgrade_target` in `src/recovery.rs` to construct sibling co-downgrade targets in one place and return `None` when the prior version is unavailable instead of defaulting to an empty target version. Both dependency-closure expansion branches now use the helper.
+6. **Snapshot fallback command construction duplicated — FIXED**
    - `src/recovery.rs:648-690` and provider implementations `src/recovery.rs:1010-1026`, `1057-1068` build similar `sudo snapper/timeshift` command vectors in different places.
-7. **Test fixture duplication**
+   - **Status:** **FIXED** (2026-12-24).
+   - **Fix applied:** Added shared `snapper_rollback_command` and `timeshift_rollback_command` builders in `src/recovery.rs`; `build_snapshot_fallback`, `RealSnapperProvider::rollback_command`, and `RealTimeshiftProvider::rollback_command` now all delegate to them.
+7. **Test fixture duplication — FIXED**
    - Tests define mock `SystemProbe`, `PackageManager`, `SnapshotProvider`, and `LlmClient` implementations repeatedly across test files. Shared mock helpers would reduce duplication and make new negative-path tests easier.
+   - **Status:** **FIXED** (2026-12-24).
+   - **Fix applied:** Added `tests/common/mod.rs` with shared `StubPackageManager`, `StubSystemProbe`, `StubSnapshotProvider`, `StubLlmClient`, and fixture readers. Migrated `tests/watchdog_tests.rs`, `tests/correlator_tests.rs`, `tests/recovery_tests.rs`, and `tests/llm_tests.rs` to the shared mocks, removing repeated trait implementations while preserving negative-path coverage.
 
 ---
 

@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::correlator::BlameReport;
 use crate::error::{NadiError, Result};
+use crate::text::{replace_home_paths, replace_xauth_tokens, truncate_bytes, truncate_chars};
 use crate::traits::{ExplainerPrompt, LlmClient};
 
 pub const DEFAULT_LLM_URL: &str = "http://localhost:8080/v1/chat/completions";
@@ -319,67 +320,4 @@ fn strip_kv_token(input: &str, key_eq: &str) -> String {
     }
     out.push_str(rest);
     out.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn replace_xauth_tokens(input: &str) -> String {
-    let prefix = "xauth_";
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find(prefix) {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + prefix.len()..];
-        let tok_len = after
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric())
-            .count();
-        if tok_len > 0 {
-            out.push_str("xauth_<TOK>");
-            rest = &after[tok_len..];
-        } else {
-            out.push_str(prefix);
-            rest = after;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-fn replace_home_paths(input: &str) -> String {
-    let prefix = "/home/";
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find(prefix) {
-        out.push_str(&rest[..pos + prefix.len()]);
-        let after = &rest[pos + prefix.len()..];
-        let user_len = after
-            .find(|c: char| c == '/' || c.is_whitespace() || c == '"' || c == '\'' || c == ':')
-            .unwrap_or(after.len());
-        if user_len > 0 {
-            out.push_str("<USER>");
-            rest = &after[user_len..];
-        } else {
-            rest = after;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_string()
-    } else {
-        s.chars().take(max_chars).collect()
-    }
-}
-
-fn truncate_bytes(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_string()
 }

@@ -410,20 +410,48 @@ pub fn try_parse_journal_jsonl(input: &str) -> Result<Vec<JournalEntry>> {
             _ => continue,
         };
 
-        let priority = obj
-            .get("PRIORITY")
-            .and_then(|v| match v {
-                Value::String(s) => s.parse::<u8>().ok(),
-                Value::Number(n) => n.as_u64().map(|x| x as u8),
-                _ => None,
-            })
-            .unwrap_or(6);
+        let line_error = |message: String| {
+            NadiError::Config(format!(
+                "malformed journalctl JSON on line {}: {message}",
+                line_no + 1
+            ))
+        };
+        let priority = match obj.get("PRIORITY") {
+            None => 6,
+            Some(Value::Number(n)) => {
+                let raw = n
+                    .as_u64()
+                    .ok_or_else(|| line_error("PRIORITY must be an unsigned integer".into()))?;
+                u8::try_from(raw)
+                    .map_err(|_| line_error(format!("PRIORITY out of range: {raw}")))?
+            }
+            Some(Value::String(s)) => s
+                .trim()
+                .parse::<u8>()
+                .map_err(|_| line_error(format!("invalid PRIORITY '{s}'")))?,
+            Some(_) => {
+                return Err(line_error(
+                    "PRIORITY must be an unsigned integer or string".into(),
+                ))
+            }
+        };
 
-        let realtime_timestamp = obj.get("__REALTIME_TIMESTAMP").and_then(|v| match v {
-            Value::String(s) => s.parse::<u64>().ok(),
-            Value::Number(n) => n.as_u64(),
-            _ => None,
-        });
+        let realtime_timestamp = match obj.get("__REALTIME_TIMESTAMP") {
+            None => None,
+            Some(Value::Number(n)) => Some(n.as_u64().ok_or_else(|| {
+                line_error("__REALTIME_TIMESTAMP must be an unsigned integer".into())
+            })?),
+            Some(Value::String(s)) => Some(
+                s.trim()
+                    .parse::<u64>()
+                    .map_err(|_| line_error(format!("invalid __REALTIME_TIMESTAMP '{s}'")))?,
+            ),
+            Some(_) => {
+                return Err(line_error(
+                    "__REALTIME_TIMESTAMP must be an unsigned integer or string".into(),
+                ))
+            }
+        };
 
         let get_str = |key: &str| {
             obj.get(key)
@@ -449,11 +477,6 @@ pub fn try_parse_journal_jsonl(input: &str) -> Result<Vec<JournalEntry>> {
     Ok(entries)
 }
 
-/// Parse `journalctl -o json` JSONL output into structured [`JournalEntry`] items.
-pub fn parse_journal_jsonl(input: &str) -> Vec<JournalEntry> {
-    try_parse_journal_jsonl(input).unwrap_or_default()
-}
-
 /// Strictly parse `systemctl --failed --output=json` array output.
 pub fn try_parse_failed_units_json(input: &str, is_user: bool) -> Result<Vec<FailedUnit>> {
     let trimmed = input.trim();
@@ -474,11 +497,11 @@ pub fn try_parse_failed_units_json(input: &str, is_user: bool) -> Result<Vec<Fai
                 "malformed systemctl JSON output: expected unit objects".to_string(),
             ));
         };
-        let get_str = |k: &str| {
-            obj.get(k)
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string()
+        // Optional display metadata may be absent; missing values remain empty
+        // instead of aborting a parse that already validated the unit name.
+        let get_optional_str = |k: &str| match obj.get(k).and_then(Value::as_str) {
+            Some(value) => value.to_string(),
+            None => String::new(),
         };
         let unit = obj
             .get("unit")
@@ -493,19 +516,14 @@ pub fn try_parse_failed_units_json(input: &str, is_user: bool) -> Result<Vec<Fai
             .to_string();
         out.push(FailedUnit {
             unit,
-            load: get_str("load"),
-            active: get_str("active"),
-            sub: get_str("sub"),
-            description: get_str("description"),
+            load: get_optional_str("load"),
+            active: get_optional_str("active"),
+            sub: get_optional_str("sub"),
+            description: get_optional_str("description"),
             is_user,
         });
     }
     Ok(out)
-}
-
-/// Parse `systemctl --failed --output=json` array output.
-pub fn parse_failed_units_json(input: &str, is_user: bool) -> Vec<FailedUnit> {
-    try_parse_failed_units_json(input, is_user).unwrap_or_default()
 }
 
 /// Read all `<dir>/<pkg>-<ver>/desc` files from a pacman local database directory.
@@ -628,29 +646,18 @@ pub fn parse_pacman_conf_str(content: &str) -> PacmanConfig {
 /// [`traits::PackageManager::vercmp_with_source`] and block or warn when the
 /// result is marked approximate.
 pub fn vercmp_fallback(a: &str, b: &str) -> Ordering {
-    let (ea, va, ra) = split_evr(a);
-    let (eb, vb, rb) = split_evr(b);
-    ea.parse::<u64>()
+    let left = crate::version::split_evr(a);
+    let right = crate::version::split_evr(b);
+    left.epoch
+        .parse::<u64>()
         .unwrap_or(0)
-        .cmp(&eb.parse::<u64>().unwrap_or(0))
-        .then_with(|| cmp_alpm_segment(va, vb))
-        .then_with(|| match (ra, rb) {
+        .cmp(&right.epoch.parse::<u64>().unwrap_or(0))
+        .then_with(|| cmp_alpm_segment(left.pkgver, right.pkgver))
+        .then_with(|| match (left.pkgrel, right.pkgrel) {
             // ALPM ignores pkgrel when either side omits it.
             (Some(ra), Some(rb)) => cmp_alpm_segment(ra, rb),
             _ => Ordering::Equal,
         })
-}
-
-fn split_evr(ver: &str) -> (&str, &str, Option<&str>) {
-    let (epoch, rest) = match ver.split_once(':') {
-        Some((e, r)) => (e, r),
-        None => ("0", ver),
-    };
-    let (pkgver, pkgrel) = match rest.rsplit_once('-') {
-        Some((v, r)) => (v, Some(r)),
-        None => (rest, None),
-    };
-    (epoch, pkgver, pkgrel)
 }
 
 fn cmp_alpm_segment(a: &str, b: &str) -> Ordering {
@@ -797,6 +804,11 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+        assert!(try_parse_journal_jsonl("{\"MESSAGE\":\"ok\",\"PRIORITY\":\"bad\"}").is_err());
+        assert!(
+            try_parse_journal_jsonl("{\"MESSAGE\":\"ok\",\"__REALTIME_TIMESTAMP\":\"bad\"}")
+                .is_err()
         );
 
         assert!(try_parse_failed_units_json("not-json", false).is_err());
