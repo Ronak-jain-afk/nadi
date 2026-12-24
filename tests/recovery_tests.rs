@@ -1,7 +1,10 @@
+mod common;
+
 use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use common::{fixture_dir, StubPackageManager, StubSnapshotProvider};
 use nadi::correlator::BlameReport;
 use nadi::db::{
     BaselineSource, BumpClass, HealthStatus, LedgerDb, NewPackageDelta, PackageAction,
@@ -16,89 +19,12 @@ use nadi::recovery::{
 use nadi::sys::{parse_pacman_conf_str, read_local_db, vercmp_fallback, RealPackageManager};
 use nadi::traits::{
     CachedArchive, LocalPackageMeta, PackageManager, PacmanConfig, SnapshotBackend, SnapshotInfo,
-    SnapshotProvider,
 };
 use nadi::tui::render_app;
 use nadi::tui::state::{AppState, Tab};
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 use tempfile::TempDir;
-
-struct MockRecoveryPkgMgr {
-    conf: PacmanConfig,
-    local_pkgs: Vec<LocalPackageMeta>,
-    archives: Vec<CachedArchive>,
-}
-
-impl PackageManager for MockRecoveryPkgMgr {
-    fn parse_pacman_conf(&self) -> Result<PacmanConfig> {
-        Ok(self.conf.clone())
-    }
-    fn query_owner(&self, _path: &Path) -> Result<Option<String>> {
-        Ok(None)
-    }
-    fn unit_fragment_path(&self, _unit: &str, _is_user: bool) -> Result<Option<PathBuf>> {
-        Ok(None)
-    }
-    fn local_packages(&self) -> Result<Vec<LocalPackageMeta>> {
-        Ok(self.local_pkgs.clone())
-    }
-    fn vercmp(&self, a: &str, b: &str) -> Result<Ordering> {
-        Ok(vercmp_fallback(a, b))
-    }
-    fn scan_cache(&self, _cache_dirs: &[PathBuf]) -> Result<Vec<CachedArchive>> {
-        Ok(self.archives.clone())
-    }
-}
-
-struct MockSnapshotProvider {
-    backend: SnapshotBackend,
-    snaps: Vec<SnapshotInfo>,
-}
-
-impl SnapshotProvider for MockSnapshotProvider {
-    fn backend_name(&self) -> SnapshotBackend {
-        self.backend
-    }
-    fn list_snapshots(&self) -> Result<Vec<SnapshotInfo>> {
-        Ok(self.snaps.clone())
-    }
-    fn rollback_command(&self, id: &str) -> Vec<String> {
-        vec![
-            "sudo".into(),
-            "snapper".into(),
-            "-c".into(),
-            "root".into(),
-            "undochange".into(),
-            format!("{id}..0"),
-        ]
-    }
-}
-
-struct FailingSnapshotProvider;
-
-impl SnapshotProvider for FailingSnapshotProvider {
-    fn backend_name(&self) -> SnapshotBackend {
-        SnapshotBackend::Snapper
-    }
-    fn list_snapshots(&self) -> Result<Vec<SnapshotInfo>> {
-        Err(nadi::error::NadiError::Config(
-            "snapper list failed: permission denied".into(),
-        ))
-    }
-    fn rollback_command(&self, id: &str) -> Vec<String> {
-        vec![
-            "sudo".into(),
-            "snapper".into(),
-            "undochange".into(),
-            format!("{id}..0"),
-        ]
-    }
-}
-
-fn fixture_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
-}
 
 fn seed_pipewire_tx(dir: &TempDir) -> (LedgerDb, i64) {
     let db = LedgerDb::open_read_write(dir.path().join("ledger.db")).unwrap();
@@ -234,7 +160,7 @@ fn pipewire_co_downgrade_closure_is_safe_when_all_archives_cached() {
         has_sig: true,
     });
 
-    let mgr = MockRecoveryPkgMgr {
+    let mgr = StubPackageManager {
         conf: PacmanConfig {
             cache_dirs: vec![PathBuf::from("/var/cache/pacman/pkg")],
             ignore_pkg: Vec::new(),
@@ -242,6 +168,8 @@ fn pipewire_co_downgrade_closure_is_safe_when_all_archives_cached() {
         },
         local_pkgs,
         archives,
+
+        ..Default::default()
     };
 
     let plan = plan_package_rollback(pw_delta, &txw, &mgr, None).unwrap();
@@ -279,14 +207,18 @@ fn pipewire_missing_sibling_archive_reports_partial_cache_missing_with_snapshot_
     let archives = RealPackageManager::default()
         .scan_cache(&[fixture_dir().join("pacman/cache")])
         .unwrap();
-    let mgr = MockRecoveryPkgMgr {
+    let mgr = StubPackageManager {
         conf: PacmanConfig::default(),
         local_pkgs,
         archives,
+
+        ..Default::default()
     };
-    let snap = MockSnapshotProvider {
+    let snap = StubSnapshotProvider {
         backend: SnapshotBackend::Snapper,
         snaps: vec![],
+
+        ..Default::default()
     };
 
     let plan = plan_package_rollback(pw_delta, &txw, &mgr, Some(&snap)).unwrap();
@@ -323,10 +255,12 @@ fn unresolved_external_dep_marks_rollback_unsafe_blocked() {
         replaces: vec![],
     });
 
-    let mgr = MockRecoveryPkgMgr {
+    let mgr = StubPackageManager {
         conf: PacmanConfig::default(),
         local_pkgs,
         archives: vec![],
+
+        ..Default::default()
     };
 
     let plan = plan_package_rollback(pw_delta, &txw, &mgr, None).unwrap();
@@ -402,7 +336,7 @@ fn pacman_conf_ignore_pkg_edit_is_section_aware_and_preserves_user_pins() {
 fn snapshot_fixture_parsers_handle_snapper_and_timeshift() {
     let snapper_raw =
         fs::read_to_string(fixture_dir().join("snapshots/snapper_list.json")).unwrap();
-    let snaps = parse_snapper_json(&snapper_raw);
+    let snaps = parse_snapper_json(&snapper_raw).unwrap();
     assert_eq!(snaps.len(), 3);
     assert_eq!(snaps[1].id, "71");
     assert_eq!(snaps[2].pre_number.as_deref(), Some("71"));
@@ -414,10 +348,15 @@ fn snapshot_fixture_parsers_handle_snapper_and_timeshift() {
     ));
 
     let ts_list = fs::read_to_string(fixture_dir().join("snapshots/timeshift_list.txt")).unwrap();
-    let ts_snaps = parse_timeshift_list(&ts_list);
+    let ts_snaps = parse_timeshift_list(&ts_list).unwrap();
     assert_eq!(ts_snaps.len(), 2);
     assert_eq!(ts_snaps[0].id, "2026-12-20_10-00-00");
     assert_eq!(ts_snaps[0].snapshot_type, "O");
+
+    assert!(parse_timeshift_list("0 > only-name").is_err());
+    assert!(parse_snapper_json("not-json").is_err());
+    assert!(parse_snapper_json("{}").is_err());
+    assert!(parse_snapper_json(r#"[{"type":"single"}]"#).is_err());
 }
 
 #[test]
@@ -561,10 +500,12 @@ fn newly_installed_package_rollback_produces_applyable_remove_command() {
         .unwrap()
         .unwrap();
     let txw = db.get_transaction_with_deltas(tx_id).unwrap().unwrap();
-    let mgr = MockRecoveryPkgMgr {
+    let mgr = StubPackageManager {
         conf: PacmanConfig::default(),
         local_pkgs: vec![],
         archives: vec![],
+
+        ..Default::default()
     };
     let plan = plan_package_rollback(&txw.deltas[0], &txw, &mgr, None).unwrap();
     assert_eq!(plan.status, SafetyStatus::Safe);
@@ -627,7 +568,7 @@ fn mixed_transaction_rollback_sequences_remove_before_atomic_upgrade() {
         .unwrap()
         .unwrap();
     let txw = db.get_transaction_with_deltas(tx_id).unwrap().unwrap();
-    let mgr = MockRecoveryPkgMgr {
+    let mgr = StubPackageManager {
         conf: PacmanConfig::default(),
         local_pkgs: vec![],
         archives: vec![CachedArchive {
@@ -637,6 +578,8 @@ fn mixed_transaction_rollback_sequences_remove_before_atomic_upgrade() {
             path: PathBuf::from("/var/cache/pacman/pkg/foo-1.0-1-x86_64.pkg.tar.zst"),
             has_sig: true,
         }],
+
+        ..Default::default()
     };
 
     let plan = plan_transaction_rollback(&txw, &mgr, None).unwrap();
@@ -912,7 +855,7 @@ fn format_command_quotes_every_argument_and_escapes_metacharacters() {
     }
 }
 
-struct ApproximateRecoveryPkgMgr<'a>(&'a MockRecoveryPkgMgr);
+struct ApproximateRecoveryPkgMgr<'a>(&'a StubPackageManager);
 
 impl PackageManager for ApproximateRecoveryPkgMgr<'_> {
     fn parse_pacman_conf(&self) -> Result<PacmanConfig> {
@@ -956,10 +899,12 @@ fn approximate_vercmp_blocks_rollback_with_prominent_warning() {
     let archives = RealPackageManager::default()
         .scan_cache(&[fixture_dir().join("pacman/cache")])
         .unwrap();
-    let inner = MockRecoveryPkgMgr {
+    let inner = StubPackageManager {
         conf: PacmanConfig::default(),
         local_pkgs,
         archives,
+
+        ..Default::default()
     };
     let mgr = ApproximateRecoveryPkgMgr(&inner);
     let plan = plan_package_rollback(pw_delta, &txw, &mgr, None).unwrap();
@@ -1002,14 +947,18 @@ fn missing_snapshot_id_never_emits_placeholder_command() {
         .unwrap()
         .unwrap();
     let txw = db.get_transaction_with_deltas(tx_id).unwrap().unwrap();
-    let mgr = MockRecoveryPkgMgr {
+    let mgr = StubPackageManager {
         conf: PacmanConfig::default(),
         local_pkgs: vec![],
         archives: vec![],
+
+        ..Default::default()
     };
-    let snap = MockSnapshotProvider {
+    let snap = StubSnapshotProvider {
         backend: SnapshotBackend::Snapper,
         snaps: vec![],
+
+        ..Default::default()
     };
     let plan = plan_package_rollback(&txw.deltas[0], &txw, &mgr, Some(&snap)).unwrap();
     let fb = plan.snapshot_fallback.expect("guidance fallback present");
@@ -1060,12 +1009,14 @@ fn snapshot_selection_is_deterministic_without_provider_ordering() {
         .unwrap()
         .unwrap();
     let txw = db.get_transaction_with_deltas(tx_id).unwrap().unwrap();
-    let mgr = MockRecoveryPkgMgr {
+    let mgr = StubPackageManager {
         conf: PacmanConfig::default(),
         local_pkgs: vec![],
         archives: vec![],
+
+        ..Default::default()
     };
-    let snap_unsorted = MockSnapshotProvider {
+    let snap_unsorted = StubSnapshotProvider {
         backend: SnapshotBackend::Snapper,
         snaps: vec![
             snapshot("9", "2026-12-10T00:00:00Z"),
@@ -1073,8 +1024,10 @@ fn snapshot_selection_is_deterministic_without_provider_ordering() {
             snapshot("100", "2026-12-01T00:00:00Z"),
             snapshot("20", "2026-12-20T00:00:00Z"),
         ],
+
+        ..Default::default()
     };
-    let snap_reversed = MockSnapshotProvider {
+    let snap_reversed = StubSnapshotProvider {
         backend: SnapshotBackend::Snapper,
         snaps: vec![
             snapshot("20", "2026-12-20T00:00:00Z"),
@@ -1082,6 +1035,8 @@ fn snapshot_selection_is_deterministic_without_provider_ordering() {
             snapshot("nightly-2026-12-24", "2026-12-24T00:00:00Z"),
             snapshot("9", "2026-12-10T00:00:00Z"),
         ],
+
+        ..Default::default()
     };
     let fb1 = plan_package_rollback(&txw.deltas[0], &txw, &mgr, Some(&snap_unsorted))
         .unwrap()
@@ -1217,10 +1172,12 @@ fn plan_rollback_with_external_dep(dep_spec: &str) -> nadi::recovery::RollbackPl
             replaces: vec![],
         },
     ];
-    let mgr = MockRecoveryPkgMgr {
+    let mgr = StubPackageManager {
         conf: PacmanConfig::default(),
         local_pkgs,
         archives: vec![],
+
+        ..Default::default()
     };
     plan_package_rollback(&txw.deltas[0], &txw, &mgr, None).unwrap()
 }
@@ -1311,10 +1268,12 @@ fn versioned_provides_participate_in_rollback_conflict_checks() {
             replaces: vec![],
         },
     ];
-    let mgr = MockRecoveryPkgMgr {
+    let mgr = StubPackageManager {
         conf: PacmanConfig::default(),
         local_pkgs,
         archives: vec![],
+
+        ..Default::default()
     };
     let plan = plan_package_rollback(&txw.deltas[0], &txw, &mgr, None).unwrap();
     assert_eq!(plan.status, SafetyStatus::UnsafeBlocked);
@@ -1368,12 +1327,18 @@ fn snapshot_listing_failure_is_propagated_instead_of_reported_as_missing_id() {
         .unwrap()
         .unwrap();
     let txw = db.get_transaction_with_deltas(tx_id).unwrap().unwrap();
-    let mgr = MockRecoveryPkgMgr {
+    let mgr = StubPackageManager {
         conf: PacmanConfig::default(),
         local_pkgs: vec![],
         archives: vec![],
+
+        ..Default::default()
     };
-    let err = plan_package_rollback(&txw.deltas[0], &txw, &mgr, Some(&FailingSnapshotProvider))
+    let failing = StubSnapshotProvider {
+        list_error: Some("snapper list failed: permission denied".into()),
+        ..Default::default()
+    };
+    let err = plan_package_rollback(&txw.deltas[0], &txw, &mgr, Some(&failing))
         .expect_err("listing failure must propagate");
     assert!(err.to_string().contains("snapper list failed"), "err={err}");
 }
@@ -1420,19 +1385,23 @@ fn non_numeric_snapshot_ids_use_date_then_id_ordering() {
         .unwrap()
         .unwrap();
     let txw = db.get_transaction_with_deltas(tx_id).unwrap().unwrap();
-    let mgr = MockRecoveryPkgMgr {
+    let mgr = StubPackageManager {
         conf: PacmanConfig::default(),
         local_pkgs: vec![],
         archives: vec![],
+
+        ..Default::default()
     };
 
-    let provider = MockSnapshotProvider {
+    let provider = StubSnapshotProvider {
         backend: SnapshotBackend::Snapper,
         snaps: vec![
             snapshot("beta", "2026-12-20T00:00:00Z"),
             snapshot("alpha", "2026-12-20T00:00:00Z"),
             snapshot("older", "2026-12-01T00:00:00Z"),
         ],
+
+        ..Default::default()
     };
     let fb = plan_package_rollback(&txw.deltas[0], &txw, &mgr, Some(&provider))
         .unwrap()
@@ -1440,13 +1409,15 @@ fn non_numeric_snapshot_ids_use_date_then_id_ordering() {
         .unwrap();
     assert_eq!(fb.snapshot_id.as_deref(), Some("beta"));
 
-    let provider_reversed = MockSnapshotProvider {
+    let provider_reversed = StubSnapshotProvider {
         backend: SnapshotBackend::Snapper,
         snaps: vec![
             snapshot("older", "2026-12-01T00:00:00Z"),
             snapshot("alpha", "2026-12-20T00:00:00Z"),
             snapshot("beta", "2026-12-20T00:00:00Z"),
         ],
+
+        ..Default::default()
     };
     let fb2 = plan_package_rollback(&txw.deltas[0], &txw, &mgr, Some(&provider_reversed))
         .unwrap()
@@ -1503,10 +1474,12 @@ fn unversioned_dependency_on_versioned_provide_does_not_false_block() {
             replaces: vec![],
         },
     ];
-    let mgr = MockRecoveryPkgMgr {
+    let mgr = StubPackageManager {
         conf: PacmanConfig::default(),
         local_pkgs,
         archives: vec![],
+
+        ..Default::default()
     };
     let plan = plan_package_rollback(&txw.deltas[0], &txw, &mgr, None).unwrap();
     assert!(plan.unresolved_conflicts.is_empty());

@@ -1,35 +1,17 @@
+mod common;
+
+use common::{StubLlmClient, StubLlmResponse};
 use nadi::correlator::{BlameReport, SuspectResult};
 use nadi::db::{
     BaselineSource, BlameReason, BootErrorRecord, Confidence, HealthStatus, NoiseScope,
     PackageAction,
 };
-use nadi::error::{NadiError, Result};
 use nadi::llm::{
     build_prompt, build_request, estimate_tokens, explain_with_fallback,
     parse_chat_completion_response, sanitize_for_llm, ExplainOutcome, HttpLlmClient, LlmConfig,
-    MAX_COMPLETION_TOKENS, MAX_CONTEXT_TOKENS, TOTAL_TOKEN_CEILING,
+    MAX_CONTEXT_TOKENS, TOTAL_TOKEN_CEILING,
 };
-use nadi::traits::{ExplainerPrompt, FailedUnit, LlmClient};
-
-struct MockOkLlm {
-    response: String,
-}
-
-impl LlmClient for MockOkLlm {
-    fn explain(&self, prompt: &ExplainerPrompt) -> Result<String> {
-        assert_eq!(prompt.max_tokens, MAX_COMPLETION_TOKENS);
-        assert!(estimate_tokens(&prompt.user) <= MAX_CONTEXT_TOKENS);
-        Ok(self.response.clone())
-    }
-}
-
-struct MockOfflineLlm;
-
-impl LlmClient for MockOfflineLlm {
-    fn explain(&self, _prompt: &ExplainerPrompt) -> Result<String> {
-        Err(NadiError::Config("connection refused".into()))
-    }
-}
+use nadi::traits::FailedUnit;
 
 fn sample_large_report() -> BlameReport {
     let mut new_errors = Vec::new();
@@ -154,8 +136,8 @@ fn explain_with_fallback_handles_success_and_offline_gracefully() {
     let report = sample_large_report();
 
     let ok = explain_with_fallback(
-        &MockOkLlm {
-            response: "- Roll back pipewire group atomically.".into(),
+        &StubLlmClient {
+            response: StubLlmResponse::Text("- Roll back pipewire group atomically.".into()),
         },
         "http://localhost:8080/v1/chat/completions",
         &report,
@@ -167,7 +149,9 @@ fn explain_with_fallback_handles_success_and_offline_gracefully() {
     );
 
     let offline = explain_with_fallback(
-        &MockOfflineLlm,
+        &StubLlmClient {
+            response: StubLlmResponse::Error("connection refused".into()),
+        },
         "http://localhost:8080/v1/chat/completions",
         &report,
         None,

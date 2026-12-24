@@ -124,7 +124,11 @@ pub fn record_pre(db: &LedgerDb, log_path: &Path, stdin: impl BufRead) -> Result
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
         Err(err) => return Err(NadiError::from_io(log_path, err)),
     };
-    let pacman_cmd = find_last_pacman_cmd(log_path).ok().flatten();
+    let pacman_cmd = match find_last_pacman_cmd(log_path) {
+        Ok(cmd) => cmd,
+        Err(NadiError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
     let started_at = Timestamp::now().to_string();
 
     db.insert_pending_transaction(&NewPendingTransaction {
@@ -340,13 +344,13 @@ fn find_rotated_pending_tx(
     stream_log_lines(log_path, 0, |line, line_start, line_end| {
         if let Some(tx) = parser.push_line(line, line_start, line_end) {
             saw_full_transaction = true;
-            consider_rotated_candidate(pending, tx, &mut best);
+            consider_rotated_candidate(pending, tx, &mut best)?;
         }
         Ok(())
     })?;
     if let Some(tx) = parser.finish() {
         saw_full_transaction = true;
-        consider_rotated_candidate(pending, tx, &mut best);
+        consider_rotated_candidate(pending, tx, &mut best)?;
     }
 
     if let Some((_, tx)) = best {
@@ -364,7 +368,7 @@ fn find_rotated_pending_tx(
         Ok(())
     })?;
     let parsed = slice_parser.finish();
-    if !pending_matches_slice_remnant(pending, &parsed) {
+    if !pending_matches_slice_remnant(pending, &parsed)? {
         return Ok(None);
     }
     let status = if parsed.completed {
@@ -391,9 +395,9 @@ fn consider_rotated_candidate(
     pending: &TransactionRecord,
     tx: SyncLogTransaction,
     best: &mut Option<(u8, SyncLogTransaction)>,
-) {
-    let Some(score) = pending_tx_match_score(pending, &tx) else {
-        return;
+) -> Result<()> {
+    let Some(score) = pending_tx_match_score(pending, &tx)? else {
+        return Ok(());
     };
     let replace = match best {
         Some((best_score, _)) => score >= *best_score,
@@ -402,19 +406,23 @@ fn consider_rotated_candidate(
     if replace {
         *best = Some((score, tx));
     }
+    Ok(())
 }
 
-fn pending_target_hints(pending: &TransactionRecord) -> Vec<String> {
-    serde_json::from_str(&pending.target_hint_json).unwrap_or_default()
+fn pending_target_hints(pending: &TransactionRecord) -> Result<Vec<String>> {
+    Ok(serde_json::from_str(&pending.target_hint_json)?)
 }
 
-fn pending_tx_match_score(pending: &TransactionRecord, tx: &SyncLogTransaction) -> Option<u8> {
-    let hints = pending_target_hints(pending);
+fn pending_tx_match_score(
+    pending: &TransactionRecord,
+    tx: &SyncLogTransaction,
+) -> Result<Option<u8>> {
+    let hints = pending_target_hints(pending)?;
     let mut marker_score = 0u8;
 
     if let (Some(pending_cmd), Some(tx_cmd)) = (&pending.pacman_cmd, &tx.pacman_cmd) {
         if pending_cmd != tx_cmd {
-            return None;
+            return Ok(None);
         }
         marker_score += 4;
     }
@@ -424,7 +432,7 @@ fn pending_tx_match_score(pending: &TransactionRecord, tx: &SyncLogTransaction) 
             .iter()
             .any(|d| hints.iter().any(|h| h == &d.package_name));
         if !matches_hint {
-            return None;
+            return Ok(None);
         }
         marker_score += 3;
     }
@@ -436,10 +444,10 @@ fn pending_tx_match_score(pending: &TransactionRecord, tx: &SyncLogTransaction) 
         (Some(pending_started), Some(tx_started)) => {
             let lag = tx_started.as_second() - pending_started.as_second();
             if !(-ROTATED_PENDING_CLOCK_SKEW_SECS..=ROTATED_PENDING_MAX_LAG_SECS).contains(&lag) {
-                return None;
+                return Ok(None);
             }
             if marker_score == 0 && lag > ROTATED_PENDING_CLOSE_WINDOW_SECS {
-                return None;
+                return Ok(None);
             }
             1
         }
@@ -448,28 +456,31 @@ fn pending_tx_match_score(pending: &TransactionRecord, tx: &SyncLogTransaction) 
 
     let score = marker_score + time_score;
     if score == 0 {
-        None
+        Ok(None)
     } else {
-        Some(score)
+        Ok(Some(score))
     }
 }
 
-fn pending_matches_slice_remnant(pending: &TransactionRecord, parsed: &SliceParseResult) -> bool {
+fn pending_matches_slice_remnant(
+    pending: &TransactionRecord,
+    parsed: &SliceParseResult,
+) -> Result<bool> {
     if parsed.deltas.is_empty()
         && !parsed.completed
         && parsed.pre_snapshot_id.is_none()
         && parsed.post_snapshot_id.is_none()
     {
-        return false;
+        return Ok(false);
     }
-    let hints = pending_target_hints(pending);
+    let hints = pending_target_hints(pending)?;
     if !hints.is_empty() && !parsed.deltas.is_empty() {
-        return parsed
+        return Ok(parsed
             .deltas
             .iter()
-            .any(|d| hints.iter().any(|h| h == &d.package_name));
+            .any(|d| hints.iter().any(|h| h == &d.package_name)));
     }
-    true
+    Ok(true)
 }
 
 fn parse_log_timestamp(raw: &str) -> Option<Timestamp> {
@@ -893,16 +904,16 @@ pub fn classify_bump(old_ver: &str, new_ver: &str) -> BumpClass {
         return BumpClass::None;
     }
 
-    let (old_epoch, old_pkgver, old_pkgrel) = split_evr(old_ver);
-    let (new_epoch, new_pkgver, new_pkgrel) = split_evr(new_ver);
+    let old = crate::version::split_evr(old_ver);
+    let new = crate::version::split_evr(new_ver);
 
-    if old_epoch != new_epoch {
+    if old.epoch != new.epoch {
         return BumpClass::Epoch;
     }
 
-    if old_pkgver != new_pkgver {
-        let old_parts: Vec<&str> = old_pkgver.split('.').collect();
-        let new_parts: Vec<&str> = new_pkgver.split('.').collect();
+    if old.pkgver != new.pkgver {
+        let old_parts: Vec<&str> = old.pkgver.split('.').collect();
+        let new_parts: Vec<&str> = new.pkgver.split('.').collect();
         let max_len = old_parts.len().max(new_parts.len());
         for idx in 0..max_len {
             let a = old_parts.get(idx).copied().unwrap_or("0");
@@ -918,7 +929,7 @@ pub fn classify_bump(old_ver: &str, new_ver: &str) -> BumpClass {
         return BumpClass::Patch;
     }
 
-    if old_pkgrel != new_pkgrel {
+    if old.pkgrel_or_zero() != new.pkgrel_or_zero() {
         return BumpClass::Pkgrel;
     }
 
@@ -973,18 +984,6 @@ fn pick_preferred_snapshot(snaps: &[(String, String)]) -> Option<String> {
         .find(|(cfg, _)| cfg == "root")
         .or_else(|| snaps.first())
         .map(|(_, id)| id.clone())
-}
-
-fn split_evr(ver: &str) -> (&str, &str, &str) {
-    let (epoch, rest) = match ver.split_once(':') {
-        Some((e, r)) => (e, r),
-        None => ("0", ver),
-    };
-    let (pkgver, pkgrel) = match rest.rsplit_once('-') {
-        Some((v, r)) => (v, r),
-        None => (rest, "0"),
-    };
-    (epoch, pkgver, pkgrel)
 }
 
 fn stream_log_lines(

@@ -1,8 +1,11 @@
+mod common;
+
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
+use common::{fixture_dir, StubPackageManager, StubSystemProbe};
 use jiff::Timestamp;
 use nadi::correlator::{run_blame, score_candidates};
 use nadi::db::{
@@ -10,63 +13,12 @@ use nadi::db::{
     NewPackageDelta, NoiseObservation, NoiseScope, PackageAction, SyncLogTransaction,
     TransactionStatus,
 };
-use nadi::error::Result;
-use nadi::sys::{parse_failed_units_json, read_local_db, vercmp_fallback};
-use nadi::traits::{
-    CachedArchive, FailedUnit, JournalEntry, LocalPackageMeta, PackageManager, PacmanConfig,
-    SystemProbe,
-};
+use nadi::sys::{read_local_db, try_parse_failed_units_json, vercmp_fallback};
+use nadi::traits::{FailedUnit, JournalEntry};
 use tempfile::TempDir;
 
-struct MockPkgMgr {
-    owners: HashMap<String, String>,
-    fragments: HashMap<String, PathBuf>,
-    local_pkgs: Vec<LocalPackageMeta>,
-}
-
-impl PackageManager for MockPkgMgr {
-    fn parse_pacman_conf(&self) -> Result<PacmanConfig> {
-        Ok(PacmanConfig::default())
-    }
-    fn query_owner(&self, path: &Path) -> Result<Option<String>> {
-        Ok(self.owners.get(path.to_string_lossy().as_ref()).cloned())
-    }
-    fn unit_fragment_path(&self, unit: &str, _is_user: bool) -> Result<Option<PathBuf>> {
-        Ok(self.fragments.get(unit).cloned())
-    }
-    fn local_packages(&self) -> Result<Vec<LocalPackageMeta>> {
-        Ok(self.local_pkgs.clone())
-    }
-    fn vercmp(&self, a: &str, b: &str) -> Result<Ordering> {
-        Ok(vercmp_fallback(a, b))
-    }
-    fn scan_cache(&self, _cache_dirs: &[PathBuf]) -> Result<Vec<CachedArchive>> {
-        Ok(Vec::new())
-    }
-}
-
-struct EmptyProbe;
-
-impl SystemProbe for EmptyProbe {
-    fn boot_id(&self) -> Result<String> {
-        Ok("boot-empty".into())
-    }
-    fn kernel_version(&self) -> Result<String> {
-        Ok("6.18.1".into())
-    }
-    fn journal_errors(&self, _b: &str, _p: u8) -> Result<Vec<JournalEntry>> {
-        Ok(Vec::new())
-    }
-    fn failed_system_units(&self) -> Result<Vec<FailedUnit>> {
-        Ok(Vec::new())
-    }
-    fn failed_user_units(&self, _uid: Option<u32>) -> Result<Vec<FailedUnit>> {
-        Ok(Vec::new())
-    }
-}
-
 fn local_db_fixture_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pacman/local_db")
+    fixture_dir().join("pacman/local_db")
 }
 
 #[test]
@@ -151,12 +103,9 @@ fn pipewire_worked_example_matches_plan_scores_and_confidence() {
     })
     .unwrap();
 
-    let failed_raw = fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/systemctl/failed_pipewire.json"),
-    )
-    .unwrap();
-    let failed_units = parse_failed_units_json(&failed_raw, true);
+    let failed_raw =
+        fs::read_to_string(fixture_dir().join("systemctl/failed_pipewire.json")).unwrap();
+    let failed_units = try_parse_failed_units_json(&failed_raw, true).unwrap();
 
     let boot_id = db
         .upsert_boot_snapshot(&NewBootSnapshot {
@@ -210,14 +159,20 @@ fn pipewire_worked_example_matches_plan_scores_and_confidence() {
         "pipewire-pulse.service".into(),
         PathBuf::from("/usr/lib/systemd/user/pipewire-pulse.service"),
     );
-    let pkg_mgr = MockPkgMgr {
+    let pkg_mgr = StubPackageManager {
         owners,
         fragments,
         local_pkgs: read_local_db(&local_db_fixture_path()).unwrap(),
+        ..Default::default()
     };
 
+    let probe = StubSystemProbe {
+        boot_id: "boot-empty".into(),
+        kernel_version: "6.18.1".into(),
+        ..Default::default()
+    };
     let now: Timestamp = "2026-12-23T12:00:00Z".parse().unwrap();
-    let report = run_blame(&db, &EmptyProbe, &pkg_mgr, Some("boot-pw"), false, now).unwrap();
+    let report = run_blame(&db, &probe, &pkg_mgr, Some("boot-pw"), false, now).unwrap();
     assert!(report.persisted);
     // `firefox` has zero signal matches (only TX_MOST_RECENT + patch bump) so it is
     // excluded from the default suspect list.
@@ -236,7 +191,7 @@ fn pipewire_worked_example_matches_plan_scores_and_confidence() {
     assert_eq!(report.suspects[2].confidence, Confidence::Medium);
 
     // With --all (include_all = true), firefox is still surfaced with its score.
-    let all_report = run_blame(&db, &EmptyProbe, &pkg_mgr, Some("boot-pw"), true, now).unwrap();
+    let all_report = run_blame(&db, &probe, &pkg_mgr, Some("boot-pw"), true, now).unwrap();
     assert_eq!(all_report.suspects.len(), 4);
     assert_eq!(all_report.suspects[3].package_name, "firefox");
     assert_eq!(all_report.suspects[3].score, 17);
@@ -244,7 +199,7 @@ fn pipewire_worked_example_matches_plan_scores_and_confidence() {
 
     // Read-only DB computes blame in-memory without writing blame_results.
     let ro = LedgerDb::open_read_only(dir.path().join("ledger.db")).unwrap();
-    let ro_report = run_blame(&ro, &EmptyProbe, &pkg_mgr, Some("boot-pw"), false, now).unwrap();
+    let ro_report = run_blame(&ro, &probe, &pkg_mgr, Some("boot-pw"), false, now).unwrap();
     assert!(!ro_report.persisted);
     assert_eq!(ro_report.suspects[0].score, 109);
 }
@@ -341,19 +296,25 @@ fn default_suspects_exclude_packages_without_signal_matches() {
     })
     .unwrap();
 
-    let pkg_mgr = MockPkgMgr {
+    let pkg_mgr = StubPackageManager {
         owners: HashMap::new(),
         fragments: HashMap::new(),
         local_pkgs: Vec::new(),
+        ..Default::default()
+    };
+    let probe = StubSystemProbe {
+        boot_id: "boot-empty".into(),
+        kernel_version: "6.18.1".into(),
+        ..Default::default()
     };
     let now: Timestamp = "2026-12-23T12:00:00Z".parse().unwrap();
 
     // Default blame hides `bc` even though TX_MOST_RECENT gives it score=15.
-    let report = run_blame(&db, &EmptyProbe, &pkg_mgr, None, false, now).unwrap();
+    let report = run_blame(&db, &probe, &pkg_mgr, None, false, now).unwrap();
     assert!(report.suspects.is_empty());
 
     // `--all` still shows `bc` with score=15.
-    let all_report = run_blame(&db, &EmptyProbe, &pkg_mgr, None, true, now).unwrap();
+    let all_report = run_blame(&db, &probe, &pkg_mgr, None, true, now).unwrap();
     assert_eq!(all_report.suspects.len(), 1);
     assert_eq!(all_report.suspects[0].package_name, "bc");
     assert_eq!(all_report.suspects[0].score, 15);
@@ -400,12 +361,9 @@ fn nvidia_kernel_regression_ranks_nvidia_high_confidence() {
     })
     .unwrap();
 
-    let failed_raw = fs::read_to_string(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/systemctl/failed_nvidia.json"),
-    )
-    .unwrap();
-    let failed_sys = parse_failed_units_json(&failed_raw, false);
+    let failed_raw =
+        fs::read_to_string(fixture_dir().join("systemctl/failed_nvidia.json")).unwrap();
+    let failed_sys = try_parse_failed_units_json(&failed_raw, false).unwrap();
 
     let boot_id = db
         .upsert_boot_snapshot(&NewBootSnapshot {
@@ -458,14 +416,20 @@ fn nvidia_kernel_regression_ranks_nvidia_high_confidence() {
         "nvidia-persistenced.service".into(),
         PathBuf::from("/usr/lib/systemd/system/nvidia-persistenced.service"),
     );
-    let pkg_mgr = MockPkgMgr {
+    let pkg_mgr = StubPackageManager {
         owners,
         fragments,
         local_pkgs: Vec::new(),
+        ..Default::default()
     };
 
+    let probe = StubSystemProbe {
+        boot_id: "boot-empty".into(),
+        kernel_version: "6.18.1".into(),
+        ..Default::default()
+    };
     let now: Timestamp = "2026-12-23T12:00:00Z".parse().unwrap();
-    let report = run_blame(&db, &EmptyProbe, &pkg_mgr, Some("boot-nv"), false, now).unwrap();
+    let report = run_blame(&db, &probe, &pkg_mgr, Some("boot-nv"), false, now).unwrap();
     assert_eq!(report.suspects[0].package_name, "nvidia-utils");
     assert_eq!(report.suspects[0].confidence, Confidence::High);
     assert!(report.suspects[0]
@@ -519,10 +483,11 @@ fn score_candidates_tie_breaks_deterministically_by_name() {
     .unwrap();
 
     let txs = db.list_transactions_with_deltas(5).unwrap();
-    let pkg_mgr = MockPkgMgr {
+    let pkg_mgr = StubPackageManager {
         owners: HashMap::new(),
         fragments: HashMap::new(),
         local_pkgs: Vec::new(),
+        ..Default::default()
     };
     let scored = score_candidates(&txs, &[], &[], &pkg_mgr, &[]).unwrap();
     assert_eq!(scored[0].score, scored[1].score);
@@ -620,10 +585,11 @@ fn wrapped_kernel_module_dump_lines_are_skipped_until_cpu_marker() {
     .unwrap();
 
     let txs = db.list_transactions_with_deltas(5).unwrap();
-    let pkg_mgr = MockPkgMgr {
+    let pkg_mgr = StubPackageManager {
         owners: HashMap::new(),
         fragments: HashMap::new(),
         local_pkgs: Vec::new(),
+        ..Default::default()
     };
     let scored = score_candidates(&txs, &[], &errors, &pkg_mgr, &[]).unwrap();
     let pw = scored
@@ -642,35 +608,6 @@ fn wrapped_kernel_module_dump_lines_are_skipped_until_cpu_marker() {
         .reasons
         .iter()
         .any(|r| r.code == "KERNEL_SUBSYSTEM_MATCH"));
-}
-
-struct ColdStartProbe {
-    current: Vec<JournalEntry>,
-    prev1: Vec<JournalEntry>,
-    prev2: Vec<JournalEntry>,
-}
-
-impl SystemProbe for ColdStartProbe {
-    fn boot_id(&self) -> Result<String> {
-        Ok("boot-live-0".into())
-    }
-    fn kernel_version(&self) -> Result<String> {
-        Ok("6.18.1".into())
-    }
-    fn journal_errors(&self, selector: &str, _p: u8) -> Result<Vec<JournalEntry>> {
-        Ok(match selector {
-            "0" => self.current.clone(),
-            "-1" => self.prev1.clone(),
-            "-2" => self.prev2.clone(),
-            _ => Vec::new(),
-        })
-    }
-    fn failed_system_units(&self) -> Result<Vec<FailedUnit>> {
-        Ok(Vec::new())
-    }
-    fn failed_user_units(&self, _uid: Option<u32>) -> Result<Vec<FailedUnit>> {
-        Ok(Vec::new())
-    }
 }
 
 #[test]
@@ -706,24 +643,39 @@ fn live_blame_computes_cold_start_baseline_in_memory() {
         realtime_timestamp: None,
     };
 
-    let probe = ColdStartProbe {
-        current: vec![
-            noise_entry("boot-live-0", "[  100][10.1] Error opening /dev/i2c-12"),
-            new_err,
-        ],
-        prev1: vec![noise_entry(
-            "boot-prev-1",
-            "[  200][20.2] Error opening /dev/i2c-13",
-        )],
-        prev2: vec![noise_entry(
-            "boot-prev-2",
-            "[  300][30.3] Error opening /dev/i2c-14",
-        )],
+    let probe = StubSystemProbe {
+        boot_id: "boot-live-0".into(),
+        kernel_version: "6.18.1".into(),
+        journals: HashMap::from([
+            (
+                "0".to_string(),
+                vec![
+                    noise_entry("boot-live-0", "[  100][10.1] Error opening /dev/i2c-12"),
+                    new_err,
+                ],
+            ),
+            (
+                "-1".to_string(),
+                vec![noise_entry(
+                    "boot-prev-1",
+                    "[  200][20.2] Error opening /dev/i2c-13",
+                )],
+            ),
+            (
+                "-2".to_string(),
+                vec![noise_entry(
+                    "boot-prev-2",
+                    "[  300][30.3] Error opening /dev/i2c-14",
+                )],
+            ),
+        ]),
+        ..Default::default()
     };
-    let pkg_mgr = MockPkgMgr {
+    let pkg_mgr = StubPackageManager {
         owners: HashMap::new(),
         fragments: HashMap::new(),
         local_pkgs: Vec::new(),
+        ..Default::default()
     };
     let now: Timestamp = "2026-12-23T12:00:00Z".parse().unwrap();
 
@@ -733,34 +685,6 @@ fn live_blame_computes_cold_start_baseline_in_memory() {
     // Repeated /dev/i2c noise is suppressed; only NVRM remains.
     assert_eq!(report.new_errors.len(), 1);
     assert!(report.new_errors[0].raw_excerpt.contains("NVRM"));
-}
-
-struct LiveSignalProbe {
-    boot_id: String,
-    journal: Vec<JournalEntry>,
-    failed_user: Vec<FailedUnit>,
-}
-
-impl SystemProbe for LiveSignalProbe {
-    fn boot_id(&self) -> Result<String> {
-        Ok(self.boot_id.clone())
-    }
-    fn kernel_version(&self) -> Result<String> {
-        Ok("6.18.1".into())
-    }
-    fn journal_errors(&self, selector: &str, _p: u8) -> Result<Vec<JournalEntry>> {
-        Ok(if selector == "0" {
-            self.journal.clone()
-        } else {
-            Vec::new()
-        })
-    }
-    fn failed_system_units(&self) -> Result<Vec<FailedUnit>> {
-        Ok(Vec::new())
-    }
-    fn failed_user_units(&self, _uid: Option<u32>) -> Result<Vec<FailedUnit>> {
-        Ok(self.failed_user.clone())
-    }
 }
 
 #[test]
@@ -789,15 +713,17 @@ fn live_blame_compares_failed_units_against_last_healthy_baseline() {
         baseline_source: BaselineSource::DbHistory,
     })
     .unwrap();
-    let probe = LiveSignalProbe {
+    let probe = StubSystemProbe {
         boot_id: "boot-live".into(),
-        journal: vec![],
+        kernel_version: "6.18.1".into(),
         failed_user: vec![preexisting],
+        ..Default::default()
     };
-    let pkg_mgr = MockPkgMgr {
+    let pkg_mgr = StubPackageManager {
         owners: HashMap::new(),
         fragments: HashMap::new(),
         local_pkgs: Vec::new(),
+        ..Default::default()
     };
     let now: Timestamp = "2026-12-23T12:00:00Z".parse().unwrap();
 
@@ -847,17 +773,19 @@ fn live_blame_detects_correlated_new_errors_in_fallback_path() {
         systemd_user_unit: Some("pipewire.service".into()),
         realtime_timestamp: None,
     };
-    let probe = LiveSignalProbe {
+    let probe = StubSystemProbe {
         boot_id: "boot-live".into(),
-        journal: (1..=3).map(make_error).collect(),
-        failed_user: vec![],
+        kernel_version: "6.18.1".into(),
+        journals: HashMap::from([("0".to_string(), (1..=3).map(make_error).collect())]),
+        ..Default::default()
     };
     let mut owners = HashMap::new();
     owners.insert("/usr/bin/pipewire".into(), "pipewire".into());
-    let pkg_mgr = MockPkgMgr {
+    let pkg_mgr = StubPackageManager {
         owners,
         fragments: HashMap::new(),
         local_pkgs: Vec::new(),
+        ..Default::default()
     };
     let now: Timestamp = "2026-12-23T12:00:00Z".parse().unwrap();
 

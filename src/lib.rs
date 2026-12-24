@@ -7,6 +7,8 @@ pub mod llm;
 pub mod recorder;
 pub mod recovery;
 pub mod sys;
+pub mod text;
 pub mod traits;
 pub mod tui;
+pub mod version;
 pub mod watchdog;

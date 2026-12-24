@@ -9,6 +9,7 @@ use crate::db::{
     NoiseObservation, NoiseScope,
 };
 use crate::error::Result;
+use crate::text::{replace_xauth_tokens, truncate_chars};
 use crate::traits::{FailedUnit, JournalEntry, PackageManager, SystemProbe};
 
 pub const MAX_NORMALIZED_CHARS: usize = 300;
@@ -166,16 +167,15 @@ pub fn evaluate_boot(
     }
 
     // Identify newly failed units compared to last healthy boot (if available).
-    let prev_failed_names: HashSet<String> = last_healthy
-        .as_ref()
-        .map(|b| {
-            b.failed_system_units
-                .iter()
-                .chain(b.failed_user_units.iter())
-                .map(|u| u.unit.clone())
-                .collect()
-        })
-        .unwrap_or_default();
+    let prev_failed_names: HashSet<String> = match last_healthy.as_ref() {
+        Some(baseline) => baseline
+            .failed_system_units
+            .iter()
+            .chain(baseline.failed_user_units.iter())
+            .map(|u| u.unit.clone())
+            .collect(),
+        None => HashSet::new(),
+    };
     let new_failed_unit_count = failed_system_units
         .iter()
         .chain(failed_user_units.iter())
@@ -450,10 +450,7 @@ fn count_correlated_new_errors(
             let owner = if let Some(cached) = owner_cache.get(exe) {
                 cached.clone()
             } else {
-                let resolved = pkg_mgr
-                    .query_owner(std::path::Path::new(exe))
-                    .ok()
-                    .flatten();
+                let resolved = pkg_mgr.query_owner(std::path::Path::new(exe))?;
                 owner_cache.insert(exe.clone(), resolved.clone());
                 resolved
             };
@@ -603,29 +600,6 @@ fn replace_prefixed_digits(input: &str, prefix: &str, replacement: &str) -> Stri
     out
 }
 
-fn replace_xauth_tokens(input: &str) -> String {
-    let prefix = "xauth_";
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(pos) = rest.find(prefix) {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + prefix.len()..];
-        let tok_len = after
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric())
-            .count();
-        if tok_len > 0 {
-            out.push_str("xauth_<TOK>");
-            rest = &after[tok_len..];
-        } else {
-            out.push_str(prefix);
-            rest = after;
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
 fn replace_pid_tid(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
@@ -660,14 +634,6 @@ fn replace_pid_tid(input: &str) -> String {
         i += ch.len_utf8();
     }
     out
-}
-
-fn truncate_chars(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_string()
-    } else {
-        s.chars().take(max_chars).collect()
-    }
 }
 
 fn hex_lower(bytes: &[u8]) -> String {
